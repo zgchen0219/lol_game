@@ -1,0 +1,35 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[application]
+
+config/name="幻灵狂潮 | Operation: Anima Swarm"
+config/description="参考《英雄联盟：无尽狂潮》打造的 2.5D 像素精灵幸存者动作游戏（逻辑与渲染解耦 + 1-4人联机架构预留）"
+run/main_scene="res://scenes/Main.tscn"
+config/features=PackedStringArray("4.7", "Forward Plus")
+config/icon="res://assets/sprites/icon.png"
+
+[autoload]
+
+MetaProgression="*res://scripts/autoload/MetaProgression.gd"
+NetworkManager="*res://scripts/autoload/NetworkManager.gd"
+
+[display]
+
+window/size/viewport_width=1440
+window/size/viewport_height=900
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[rendering]
+
+textures/canvas_textures/default_texture_filter=0
+textures/vram_compression/import_etc2_astc=true
+anti_aliasing/quality/msaa_3d=1

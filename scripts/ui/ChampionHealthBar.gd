@@ -27,13 +27,13 @@ var _trail_hp: float = 0.0
 var _trail_hold: float = 0.0
 var _pulse_t: float = 0.0
 var _has_sample: bool = false
-var _frame: StyleBoxFlat = UiThemeHelper.make_panel_box(Color("#0c101c", 0.92), Color("#c8a858"), 1, 4, 0)
+var _frame: StyleBoxFlat = UiThemeHelper.make_panel_box(Color("#251c41", 0.96), Color("#ffdc79"), 1, 7, 0)
 
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	if style == BarStyle.HUD_BOTTOM:
-		custom_minimum_size = Vector2(260, 26)
+		custom_minimum_size = Vector2(260, 30)
 		size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	else:
 		size = OVERHEAD_SIZE
@@ -98,19 +98,18 @@ func _draw() -> void:
 	var frame_rect := Rect2(left, top, size.x - left, size.y - top)
 	var slot := Rect2(frame_rect.position + Vector2(3, 3), frame_rect.size - Vector2(6, 10))
 	var pulse: float = (sin(_pulse_t) + 1.0) * 0.5
-	var border: Color = Color("#c8a858") if is_local_player else Color("#4f709c")
+	var border: Color = Color("#ffdc79") if is_local_player else Color("#9fd8ff")
 	if _is_low_health():
-		border = border.lerp(Color("#ff4757"), 0.45 + pulse * 0.45)
+		border = border.lerp(Color("#ff6487"), 0.45 + pulse * 0.45)
 	_frame.border_color = border
 	draw_style_box(_frame, frame_rect)
-	draw_rect(slot, Color("#141926"))
+	draw_rect(slot, Color("#1b1431"))
 
 	if overhead:
-		var badge := Rect2(1, top + 2, 18, 18)
-		draw_style_box(_frame, badge)
-		# A diagonal rank slash follows the game's neon UI styling.
-		draw_line(Vector2(3, top + 18), Vector2(8, top + 15), border, 1.5, true)
-		_draw_caption(str(level), badge, 10, Color.WHITE)
+		var badge := Rect2(1, top + 1, 20, 20)
+		draw_circle(badge.get_center(), 11, Color("#251c41"), true, -1.0, true)
+		draw_circle(badge.get_center(), 9, border, true, -1.0, true)
+		_draw_caption(str(level), badge, 11, Color("#251c41"), HORIZONTAL_ALIGNMENT_CENTER, false)
 		if show_name:
 			_draw_caption(player_name, Rect2(-12, 0, size.x + 24, NAME_HEIGHT), 11, Color("#eef5ff"))
 
@@ -123,10 +122,10 @@ func _draw() -> void:
 	var hp_fraction: float = clampf(hp / cap, 0.0, 1.0)
 	var trail_fraction: float = clampf(_trail_hp / cap, hp_fraction, 1.0)
 	var shield_end: float = clampf((hp + shield) / cap, hp_fraction, 1.0)
-	var life: Color = Color("#3ee86e") if is_local_player else Color("#38bdf8")
+	var life: Color = Color("#77efd0") if is_local_player else Color("#91cdff")
 	if _is_low_health():
-		life = (Color("#ff4757") if is_local_player else Color("#ff6b6b")).lightened(pulse * 0.24)
-	_fill_range(slot, hp_fraction, trail_fraction, Color("#fff1b8", 0.92))
+		life = (Color("#ff6487") if is_local_player else Color("#ff6b6b")).lightened(pulse * 0.24)
+	_fill_range(slot, hp_fraction, trail_fraction, Color("#ffae8e", 0.98))
 	_fill_range(slot, 0.0, hp_fraction, life)
 	_fill_range(Rect2(slot.position, Vector2(slot.size.x, 2)), 0.0, hp_fraction, life.lightened(0.38))
 	if shield_end > hp_fraction:
@@ -138,15 +137,20 @@ func _draw() -> void:
 
 	if show_resource:
 		var strip := Rect2(slot.position.x, slot.end.y + 1, slot.size.x, 3)
-		draw_rect(strip, Color("#101522"))
+		draw_rect(strip, Color("#1b1431"))
 		_fill_range(strip, 0.0, resource_ratio, resource_color)
 
 	if not overhead:
+		# A non-colour low-health cue keeps the warning clear with red/green colour blindness.
 		var hp_text: String = "%d / %d" % [ceili(hp), roundi(max_hp)]
 		if shield > 0.0:
 			hp_text = "%d (+%d盾 %.1fs) / %d" % [ceili(hp), ceili(shield), shield_timer, roundi(max_hp)]
-		_draw_caption(hp_text, slot, 12, Color.WHITE)
-		if hp_regen >= 0.5 and hp < max_hp - 1.0:
+		if _is_low_health():
+			_draw_caption("危险" if shield <= 0.0 else "!", slot.grow(-3), 11, Color("#fff6e7"), HORIZONTAL_ALIGNMENT_LEFT)
+		elif ice_armor_ready and shield <= 0.0:
+			_draw_caption("冰甲", slot.grow(-3), 11, Color("#bcffff"), HORIZONTAL_ALIGNMENT_LEFT)
+		_draw_caption(hp_text, slot, 13, Color.WHITE)
+		if hp_regen >= 0.5 and hp < max_hp - 1.0 and (shield <= 0.0 or slot.size.x >= 320.0):
 			_draw_caption("+%.1f/s" % hp_regen, slot.grow(-2), 11, Color("#bcffe1"), HORIZONTAL_ALIGNMENT_RIGHT)
 
 
@@ -157,18 +161,21 @@ func _fill_range(rect: Rect2, start: float, finish: float, tint: Color) -> void:
 
 func _draw_ticks(slot: Rect2, cap: float) -> void:
 	var step: int = 100 if cap <= 3200.0 else 250
+	if slot.size.x * step / cap < 4.0:
+		step = 250 if cap <= 4200.0 else 500
 	for point in range(step, ceili(cap), step):
 		var major: bool = point % 1000 == 0
 		var width: float = 2.0 if major else 1.0
 		var x: float = slot.position.x + slot.size.x * float(point) / cap - width * 0.5
-		var height: float = slot.size.y if major else slot.size.y * 0.58
-		draw_rect(Rect2(x, slot.position.y, width, height), Color(0.04, 0.05, 0.09, 0.88 if major else 0.65))
+		var height: float = slot.size.y if major else slot.size.y * 0.40
+		draw_rect(Rect2(x, slot.position.y, width, height), Color("#251c41", 0.65 if major else 0.45))
 
 
-func _draw_caption(caption: String, rect: Rect2, font_size: int, tint: Color, align: HorizontalAlignment = HORIZONTAL_ALIGNMENT_CENTER) -> void:
+func _draw_caption(caption: String, rect: Rect2, font_size: int, tint: Color, align: HorizontalAlignment = HORIZONTAL_ALIGNMENT_CENTER, outline: bool = true) -> void:
 	var font: Font = get_theme_default_font()
 	var baseline := Vector2(rect.position.x, rect.get_center().y + (font.get_ascent(font_size) - font.get_descent(font_size)) * 0.5)
-	draw_string_outline(font, baseline, caption, align, rect.size.x, font_size, 2, Color("#101522"))
+	if outline:
+		draw_string_outline(font, baseline, caption, align, rect.size.x, font_size, 3, Color("#251c41"))
 	draw_string(font, baseline, caption, align, rect.size.x, font_size, tint)
 
 

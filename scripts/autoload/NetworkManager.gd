@@ -275,7 +275,8 @@ func poll_now() -> void:
 			if not _pending_handshake_msg.is_empty():
 				_send_json(_pending_handshake_msg)
 				_pending_handshake_msg.clear()
-		while _ws.get_available_packet_count() > 0:
+		# Handling a rejected room can close and clear the peer in this loop.
+		while _ws != null and _ws.get_available_packet_count() > 0:
 			var raw_str := _ws.get_packet().get_string_from_utf8()
 			var parsed: Variant = JSON.parse_string(raw_str)
 			if typeof(parsed) == TYPE_DICTIONARY:

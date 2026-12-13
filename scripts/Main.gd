@@ -3,6 +3,7 @@ extends Node
 ## `BattleStage3D`, `SynthSfx`, `LobbyView`, and `BattleHudView` across Singleplayer & 1-4P Online Lockstep.
 
 const FIXED_DT: float = 1.0 / 60.0
+const SETTINGS_FILE: String = "user://arcade_settings.cfg"
 
 var stage_3d: BattleStage3D
 var sfx: SynthSfx
@@ -19,6 +20,8 @@ var reward_banked: bool = false
 var _sim_accum: float = 0.0
 var _queued_e: bool = false
 var _queued_r: bool = false
+var _last_solo_run: Dictionary = {}
+var _settings := ConfigFile.new()
 var _net_frames_processed: int = 0
 var _net_substep_queue: Array[Dictionary] = []
 var _net_sim_accum: float = 0.0
@@ -26,6 +29,7 @@ var _net_buffer_primed: bool = false
 
 
 func _ready() -> void:
+	get_window().title = "星糖狂潮 | Star Candy Swarm"
 	stage_3d = BattleStage3D.new()
 	add_child(stage_3d)
 
@@ -55,21 +59,24 @@ func _ready() -> void:
 
 	hud_view.aim_mode_toggle_requested.connect(_toggle_aim_mode)
 	hud_view.pause_toggle_requested.connect(_toggle_pause)
-	hud_view.mute_toggle_requested.connect(func() -> void:
-		sfx.muted = not sfx.muted
-		hud_view.set_mute_icon(sfx.muted)
-	)
+	hud_view.mute_toggle_requested.connect(_toggle_mute)
+	if hud_view.has_signal("rematch_requested"):
+		hud_view.connect("rematch_requested", _rematch_solo)
+	if hud_view.has_signal("next_stage_requested"):
+		hud_view.connect("next_stage_requested", _advance_solo_stage)
+	_load_arcade_settings()
+	get_window().focus_exited.connect(_pause_on_focus_loss)
 	hud_view.modal_choice_selected.connect(_pick_modal)
 	hud_view.modal_reroll_requested.connect(_reroll_modal)
 	hud_view.modal_lock_toggled.connect(_toggle_lock_modal)
 	hud_view.tutorial_skip_step_requested.connect(_skip_tutorial_step)
 	hud_view.debug_boost_requested.connect(func() -> void:
-		if world != null and not world.tutorial_mode and not NetworkManager.is_online():
+		if OS.get_cmdline_user_args().has("--debug-tools") and world != null and not world.tutorial_mode and not NetworkManager.is_online():
 			is_paused = false
 			world.debug_boost_for_testing(NetworkManager.local_player_id)
 	)
 	hud_view.debug_boss_requested.connect(func() -> void:
-		if world != null and not world.tutorial_mode and not NetworkManager.is_online():
+		if OS.get_cmdline_user_args().has("--debug-tools") and world != null and not world.tutorial_mode and not NetworkManager.is_online():
 			is_paused = false
 			world.spawn_final_boss()
 	)
@@ -78,6 +85,8 @@ func _ready() -> void:
 	var uargs: PackedStringArray = OS.get_cmdline_user_args()
 	if uargs.has("--smoke-test"):
 		call_deferred("_run_automated_smoke_test")
+	elif uargs.has("--flow-test"):
+		call_deferred("_run_release_flow_test")
 	elif uargs.has("--net-test"):
 		call_deferred("_run_live_net_test", uargs)
 
@@ -88,6 +97,7 @@ func start_match(champion_id: String, map_id: String, difficulty_id: String, tar
 			NetworkManager.request_start_match()
 		return
 
+	_last_solo_run = {"hero": champion_id, "map": map_id, "difficulty": difficulty_id, "boss_time": target_boss_time}
 	NetworkManager.reset_to_local(champion_id)
 	world = SimWorld.new()
 	world.setup(
@@ -100,6 +110,61 @@ func start_match(champion_id: String, map_id: String, difficulty_id: String, tar
 		false
 	)
 	_enter_battle_scene()
+
+
+func _rematch_solo() -> void:
+	if world == null or world.tutorial_mode or world.is_coop or world.outcome == "playing" or _last_solo_run.is_empty():
+		return
+	_bank_rewards_if_needed()
+	start_match(str(_last_solo_run["hero"]), str(_last_solo_run["map"]),
+		str(_last_solo_run["difficulty"]), float(_last_solo_run["boss_time"]))
+
+
+func _advance_solo_stage() -> void:
+	if world == null or world.tutorial_mode or world.is_coop or world.outcome != "victory" or _last_solo_run.is_empty():
+		return
+	var map_number: int = GameCatalog.MAP_ORDER.find(world.map_id)
+	if map_number < 0 or map_number + 1 >= GameCatalog.MAP_ORDER.size():
+		return
+	var next_map: String = GameCatalog.MAP_ORDER[map_number + 1]
+	var next_spec: String = GameCatalog.format_map_spec(next_map, world.map_tier)
+	_bank_rewards_if_needed()
+	MetaProgression.select_map(next_map)
+	start_match(str(_last_solo_run["hero"]), next_spec,
+		str(_last_solo_run["difficulty"]), float(_last_solo_run["boss_time"]))
+
+
+func _pause_on_focus_loss() -> void:
+	if world != null and not world.is_coop and world.outcome == "playing":
+		_queued_e = false
+		_queued_r = false
+		# Don't stack the recipe overlay over a decision prompt.
+		if not world.has_blocking_modal():
+			is_paused = true
+
+
+func _load_arcade_settings() -> void:
+	_settings.load(SETTINGS_FILE)
+	sfx.muted = bool(_settings.get_value("audio", "muted", false))
+	hud_view.set_mute_icon(sfx.muted)
+	if DisplayServer.get_name() != "headless" and bool(_settings.get_value("video", "fullscreen", false)):
+		get_window().mode = Window.MODE_FULLSCREEN
+
+
+func _toggle_mute() -> void:
+	sfx.muted = not sfx.muted
+	hud_view.set_mute_icon(sfx.muted)
+	_settings.set_value("audio", "muted", sfx.muted)
+	_settings.save(SETTINGS_FILE)
+
+
+func _toggle_fullscreen() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var fullscreen: bool = get_window().mode != Window.MODE_FULLSCREEN and get_window().mode != Window.MODE_EXCLUSIVE_FULLSCREEN
+	get_window().mode = Window.MODE_FULLSCREEN if fullscreen else Window.MODE_WINDOWED
+	_settings.set_value("video", "fullscreen", fullscreen)
+	_settings.save(SETTINGS_FILE)
 
 
 func _on_start_tutorial() -> void:
@@ -152,6 +217,7 @@ func _enter_battle_scene() -> void:
 	_queued_r = false
 
 	stage_3d.rebuild_arena(world)
+	sfx.set_music_state("battle")
 	lobby_view.visible = false
 	hud_view.visible = true
 	hud_view.reset_for_new_match()
@@ -172,6 +238,7 @@ func _do_return_to_lobby_local() -> void:
 	_bank_rewards_if_needed()
 	world = null
 	is_paused = false
+	sfx.set_music_state("lobby")
 	stage_3d.clear_dynamic_entities()
 	hud_view.visible = false
 	lobby_view.visible = true
@@ -187,11 +254,18 @@ func _bank_rewards_if_needed() -> void:
 			world.tutorial_reward_gold = MetaProgression.record_tutorial_clear(300)
 		return
 	var local_p: Dictionary = world.get_player(NetworkManager.local_player_id)
-	MetaProgression.record_run_result(world.get_settlement_gold(local_p), int(local_p["kills"]), world.outcome == "victory")
+	if local_p.is_empty():
+		return
+	MetaProgression.record_run_result(world.get_settlement_gold(local_p), int(local_p["kills"]),
+		world.outcome == "victory", str(local_p["champion_id"]), world.map_id,
+		world.map_tier, world.difficulty_id, world.outcome != "playing", local_p)
 
 
 func _pick_modal(choice_idx: int) -> void:
 	if world == null:
+		return
+	var modals: Array = world.get_player_modals(NetworkManager.local_player_id)
+	if modals.is_empty() or choice_idx < 0 or choice_idx >= (modals[0]["choices"] as Array).size():
 		return
 	if NetworkManager.is_online():
 		NetworkManager.send_modal_action({"k": "pick", "i": choice_idx})
@@ -232,6 +306,19 @@ func _toggle_pause() -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_F11:
+			_toggle_fullscreen()
+			get_viewport().set_input_as_handled()
+			return
+		if event.keycode == KEY_M:
+			_toggle_mute()
+			get_viewport().set_input_as_handled()
+			return
+		if world != null and world.outcome != "playing" and not world.is_coop and not world.tutorial_mode and (event.keycode == KEY_ENTER or event.keycode == KEY_KP_ENTER):
+			_rematch_solo()
+			get_viewport().set_input_as_handled()
+			return
 	if world == null:
 		return
 
@@ -257,6 +344,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				return
 			elif kev.keycode == KEY_3 or kev.keycode == KEY_KP_3:
 				_pick_modal(2)
+				return
+			elif kev.keycode == KEY_4 or kev.keycode == KEY_KP_4:
+				_pick_modal(3)
+				return
+			elif kev.keycode == KEY_5 or kev.keycode == KEY_KP_5:
+				_pick_modal(4)
 				return
 			elif kev.keycode == KEY_F:
 				_reroll_modal()
@@ -375,6 +468,11 @@ func _process(delta: float) -> void:
 
 	if world.outcome != "playing":
 		_bank_rewards_if_needed()
+		sfx.set_music_state("quiet")
+	elif is_paused and not world.is_coop:
+		sfx.set_music_state("quiet")
+	else:
+		sfx.set_music_state("boss" if world.boss_arena_active else "battle")
 
 	var raw_events: Array[Dictionary] = world.consume_fx_events()
 	var events: Array[Dictionary] = []
@@ -409,9 +507,84 @@ func _sample_and_submit_local_input(dt: float = 0.016) -> void:
 
 	var mouse_pos: Vector2 = get_viewport().get_mouse_position()
 	var aim_ground: Vector2 = stage_3d.screen_to_ground(mouse_pos)
-	NetworkManager.submit_local_input(Vector2(move_x, move_z), aim_mode, aim_ground, _queued_e, _queued_r, dt)
+	var movement := Vector2(move_x, move_z)
+	if DisplayServer.get_name() != "headless" and not get_window().has_focus():
+		movement = Vector2.ZERO
+		_queued_e = false
+		_queued_r = false
+	NetworkManager.submit_local_input(movement, aim_mode, aim_ground, _queued_e, _queued_r, dt)
 	_queued_e = false
 	_queued_r = false
+
+
+# Integration test from the actual scene, with accelerated encounters and an isolated save.
+func _run_release_flow_test() -> void:
+	MetaProgression.active_save_path = "user://arcade_flow_%d.json" % OS.get_process_id()
+	assert(lobby_view.visible and not hud_view.visible, "Lobby must be the first screen")
+	lobby_view.start_match_requested.emit("jinx", "warehouse", "story", 8.0)
+	assert(world != null and hud_view.visible and not lobby_view.visible, "Solo launch did not enter arena")
+	var pid: String = NetworkManager.local_player_id
+	_pause_on_focus_loss()
+	assert(is_paused, "Solo focus loss did not pause")
+	_toggle_pause()
+	assert(not is_paused, "Solo pause did not resume")
+	world.grant_team_exp(120.0)
+	var pending: Array = world.get_player_modals(pid)
+	assert(not pending.is_empty(), "No upgrade prompt after gaining XP")
+	var count_before: int = pending.size()
+	var queued_before: int = int(world.get_player(pid)["queued_levels"])
+	_pick_modal(9)
+	assert(pending.size() == count_before, "Invalid choice consumed an upgrade")
+	_pick_modal(0)
+	assert(pending.size() < count_before or int(world.get_player(pid)["queued_levels"]) < queued_before, "Upgrade was not applied")
+	while not world.get_player_modals(pid).is_empty():
+		_pick_modal(0)
+	var move_event := InputEventKey.new()
+	move_event.pressed = true
+	move_event.keycode = KEY_C
+	_unhandled_input(move_event)
+	assert(aim_mode == "manual", "Combat shortcut did not switch aim")
+	for step in range(510):
+		var input := {"move_x": 0.55 if step < 120 else 0.0, "move_z": 0.0, "aim_mode": "auto"}
+		while not world.get_player_modals(pid).is_empty():
+			_pick_modal(0)
+		world.step(FIXED_DT, {pid: input})
+		var active_player: Dictionary = world.get_player(pid)
+		active_player["hp"] = float(active_player["stats"]["max_hp"])
+		if world.boss_spawned:
+			break
+	assert(world.boss_spawned and world.boss_arena_active, "Timed boss encounter did not start")
+	var boss: Dictionary = {}
+	for enemy: Dictionary in world.enemies:
+		if bool(enemy["is_boss"]):
+			boss = enemy
+			break
+	assert(not boss.is_empty(), "Boss entity missing")
+	var old_world: SimWorld = world
+	var settled_before: int = MetaProgression.victories
+	world._damage_enemy(boss, 1.0e9, world.get_player(pid), {}, false)
+	assert(world.outcome == "victory", "Boss defeat did not produce victory")
+	_process(0.016)
+	assert(reward_banked and MetaProgression.victories == settled_before + 1, "Victory did not settle exactly once")
+	_advance_solo_stage()
+	assert(world != old_world and world.map_id == GameCatalog.MAP_ORDER[1] and world.outcome == "playing", "Next campaign stage failed")
+	assert(MetaProgression.victories == settled_before + 1, "Advance duplicated a reward")
+	var rematch_player: Dictionary = world.get_player(NetworkManager.local_player_id)
+	rematch_player["invuln_timer"] = 0.0
+	world._damage_player(rematch_player, 1.0e9, true)
+	world.step(FIXED_DT, {})
+	assert(world.outcome == "defeat", "Player defeat did not end the run")
+	_process(0.016)
+	var failed_world: SimWorld = world
+	_advance_solo_stage()
+	assert(world == failed_world, "Map advance ignored the victory gate")
+	_rematch_solo()
+	assert(world != failed_world and world.map_id == GameCatalog.MAP_ORDER[1] and world.outcome == "playing" and aim_mode == "auto", "Rematch was not a clean new run")
+	return_to_lobby()
+	assert(world == null and lobby_view.visible and not hud_view.visible, "Return to lobby did not clean up")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(MetaProgression.active_save_path))
+	print("[ReleaseFlow] PASS: lobby, launch, focus pause, choice guard, upgrade, aim, timed boss, victory, reward, next stage, defeat, rematch, lobby")
+	get_tree().quit(0)
 
 
 func _run_automated_smoke_test() -> void:
@@ -623,7 +796,7 @@ func _run_automated_smoke_test() -> void:
 	for _rev in range(186):
 		p1_c["hp"] = 1000.0
 		w_host.step(FIXED_DT, {"p1": {"move_x": 0.0, "move_z": 0.0}})
-	assert(not bool(p2_c["dead"]) and float(p2_c["hp"]) >= 450.0, "3-second teammate rescue circle failed to revive P2!")
+	assert(not bool(p2_c["dead"]) and float(p2_c["hp"]) >= float(p2_c["stats"]["max_hp"]) * 0.50 - 0.01, "3-second teammate rescue circle failed to revive P2!")
 
 	var snap: Dictionary = w_host.export_anchor_snapshot()
 	w_peer.tick = w_host.tick
@@ -801,7 +974,7 @@ func _smoke_check_tutorial() -> bool:
 	var pillar_index: int = world.enemies.find_custom(func(enemy: Dictionary) -> bool: return str(enemy["kind"]) == "boss_pillar")
 	assert(pillar_index >= 0)
 	var pillar: Dictionary = world.enemies[pillar_index]
-	assert(float(pillar["max_hp"]) == 450.0 and director.get_world_callouts()[0]["title"] == "深渊灭世剑柱")
+	assert(float(pillar["max_hp"]) == 450.0 and str(director.get_world_callouts()[0]["title"]).contains("柱"))
 	world._damage_enemy(boss, 99999.0, player, {}, false)
 	assert(float(boss["hp"]) == 1440.0)
 	_smoke_tutorial_place(Vector2(0, -50))
@@ -1019,13 +1192,29 @@ func rm_temp_save() -> void:
 
 
 func _run_live_net_test(uargs: PackedStringArray) -> void:
-	# Usage: -- --net-test host|client ws://127.0.0.1:19080 /path/to/code.txt
+	# Usage: -- --net-test host|client|reject ws://127.0.0.1:19080 /path/to/code.txt
 	var idx: int = uargs.find("--net-test")
 	var role: String = uargs[idx + 1] if uargs.size() > idx + 1 else "host"
 	var url: String = uargs[idx + 2] if uargs.size() > idx + 2 else "ws://127.0.0.1:19080"
 	var code_path: String = uargs[idx + 3] if uargs.size() > idx + 3 else "/tmp/anima_room_code.txt"
 
-	if role == "host":
+	if role == "reject":
+		var errors: Array[String] = []
+		NetworkManager.connection_status_changed.connect(func(message: String) -> void:
+			if message.contains("不存在"):
+				errors.append(message)
+		)
+		var invalid_join := NetworkManager.join_private_room(url, "0000", "QA", "jinx")
+		assert(invalid_join == OK, "Could not reach test relay")
+		for _frame in range(240):
+			if not NetworkManager.is_online():
+				break
+			await get_tree().process_frame
+		assert(not NetworkManager.is_online() and NetworkManager.room_code.is_empty() and not errors.is_empty(),
+			"Invalid room did not return an actionable error and restore local mode")
+		print("[LiveNet Reject] Nonexistent room refused cleanly. SUCCESS!")
+		get_tree().quit(0)
+	elif role == "host":
 		var err := NetworkManager.create_private_room(url, "房主1P", "yasuo", "outskirts", "extreme", 240.0)
 		assert(err == OK, "Host create_private_room failed")
 		var wait_t: float = 0.0

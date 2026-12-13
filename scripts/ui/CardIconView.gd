@@ -2,10 +2,10 @@ class_name CardIconView
 extends Control
 ## Draws card symbols on a 32×32 grid shared by the card picker and recipe book.
 
-const WHITE := Color("#f8fafc")
-const GOLD := Color("#ffe066")
-const CYAN := Color("#a5f3fc")
-const INK := Color("#17213a")
+const WHITE := Color("#fffaf2")
+const GOLD := Color("#ffdc79")
+const CYAN := Color("#90eed6")
+const INK := Color("#251c41")
 
 var icon_kind: String = ""
 var item_id: String = ""
@@ -21,6 +21,9 @@ func _init() -> void:
 
 func _draw() -> void:
 	if size.x <= 0.0 or size.y <= 0.0:
+		return
+	if icon_kind == "star":
+		_draw_star()
 		return
 	if is_evolved:
 		_disc(16, 16, 12.5, Color(1.0, 0.78, 0.22, 0.20))
@@ -43,6 +46,52 @@ func _draw() -> void:
 
 	if is_evolved:
 		_spark(4, 4, 3, GOLD)
+	if size.x >= 38.0:
+		_spark(28.5, 5.0, 2.8, WHITE)
+		_spark(4.5, 25.5, 1.9, accent_color.lightened(0.38))
+
+
+## Soft-edged sugar star. Small enough for the clock, also used as the result medal.
+func _draw_star() -> void:
+	var outline := PackedVector2Array()
+	for i in range(10):
+		var v := Vector2.UP.rotated(float(i) * TAU / 10.0)
+		var r: float = 13.35 if i % 2 == 0 else 8.9
+		outline.append(_p(16 + v.x * r, 17 + v.y * r))
+	var closed := outline.duplicate()
+	closed.append(closed[0])
+	var candy: Color = accent_color
+	var edge: Color = candy.darkened(0.18)
+	draw_polyline(closed, edge, _s(4.5), true)
+	for i in range(0, 10, 2):
+		draw_circle(outline[i], _s(2.2), edge, true, -1.0, true)
+	draw_colored_polygon(outline, candy)
+	draw_polyline(closed, candy, _s(2.3), true)
+	for i in range(0, 10, 2):
+		draw_circle(outline[i], _s(1.2), candy, true, -1.0, true)
+	_disc(15, 6.8, 1.15, WHITE)
+	_disc(9.8, 18.7, 1.65, Color("#ff81a7"))
+	_disc(22.2, 18.7, 1.65, Color("#ff81a7"))
+	for x in [12, 20]:
+		if item_id == "rest":
+			_line(x - 1, 16, x + 1, 16.5, INK, 1.4)
+		else:
+			_disc(x, 15.8, 1.5, INK)
+			_disc(x + 0.45, 15.35, 0.45, WHITE)
+	_arc(16, 17.2, 2.2, 0.22, PI - 0.22, INK, 1.1)
+	_spark(4, 6.2, 2.2, WHITE)
+	_spark(27.5, 4.7, 2.65, CYAN)
+
+
+static func make_star(icon_px: float, tint: Color = GOLD, resting: bool = false) -> CardIconView:
+	var icon := CardIconView.new()
+	icon.icon_kind = "star"
+	icon.item_id = "rest" if resting else "happy"
+	icon.accent_color = tint
+	icon.custom_minimum_size = Vector2.ONE * icon_px
+	icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	return icon
 
 
 func _p(gx: float, gy: float) -> Vector2:
@@ -558,7 +607,7 @@ static func _add_signature_avatar(root: Control, champion_id: String, box_size: 
 	avatar_frame.size = Vector2.ONE * 26.0 * avatar_scale
 	avatar_frame.add_theme_stylebox_override(
 		"panel",
-		UiThemeHelper.make_panel_box(Color(0.08, 0.10, 0.20, 0.98), Color("#ffd166"), 2, 6, 2)
+		UiThemeHelper.make_panel_box(INK, GOLD, 2, 9, 1)
 	)
 
 	var first_frame := AtlasTexture.new()
@@ -593,10 +642,10 @@ static func _make_frame(icon: CardIconView, box_size: float, radius: int, paddin
 	frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	frame.custom_minimum_size = Vector2(box_size, box_size)
 	var is_gold: bool = icon.is_evolved or icon.is_signature
-	var border: Color = Color("#ffc845") if is_gold else icon.accent_color
+	var border: Color = GOLD if is_gold else icon.accent_color.lightened(0.18)
 	frame.add_theme_stylebox_override(
 		"panel",
-		UiThemeHelper.make_panel_box(Color(0.04, 0.07, 0.15, 0.95), border, 2 if is_gold else 1, radius, padding)
+		UiThemeHelper.make_panel_box(INK.lerp(border, 0.11), border, 2 if is_gold else 1, radius + 3, padding)
 	)
 	icon.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	icon.size_flags_vertical = Control.SIZE_EXPAND_FILL

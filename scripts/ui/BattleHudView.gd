@@ -1,9 +1,6 @@
 class_name BattleHudView
 extends Control
-## Strategic Roguelike HUD (v3):
-## - Economy & Luck Panel: Tactical Credits, Next 30s Interest Payout, Current Luck
-## - Live 4-Synergy Trait Tracker (highlighting active 2-piece / 4-piece breakpoints!)
-## - Card Picker with 4-Tier Rarity Borders, Paid Reroll `[F]`, and Card Lock `[🔒]`
+## Star Candy combat HUD. Only reads simulation snapshots; all decisions use signals.
 
 signal aim_mode_toggle_requested
 signal pause_toggle_requested
@@ -15,6 +12,8 @@ signal debug_boost_requested
 signal debug_boss_requested
 signal return_to_lobby_requested
 signal tutorial_skip_step_requested()
+signal rematch_requested
+signal next_stage_requested
 
 var floating_damage_layer: Control
 var radar: MinimapRadar
@@ -72,411 +71,384 @@ var _shown_modal_sig: String = ""
 var _shown_outcome: String = ""
 var _pause_rendered: bool = false
 
+const INK := UiThemeHelper.INK
+const PLUM := UiThemeHelper.PANEL
+const EDGE := UiThemeHelper.EDGE
+const PAPER := UiThemeHelper.PAPER
+const MUTED := UiThemeHelper.MUTED
+const GOLD := UiThemeHelper.GOLD
+const PINK := UiThemeHelper.PINK
+const MINT := UiThemeHelper.MINT
+const SKY := Color("#94dfff")
+const LILAC := Color("#d1a7ff")
+const RARITY := {"common": MINT, "rare": SKY, "epic": LILAC, "legendary": GOLD}
+const RARITY_NAMES := {"common": "普通", "rare": "稀有", "epic": "史诗", "legendary": "传说"}
+
+var _bold: Font
+var _symbols: RegEx
+var _clock_bar: ProgressBar
+var _combo_panel: PanelContainer
+var _combo_lbl: Label
+var _combo_bar: ProgressBar
+var _combo_hint: Label
+var _e_cd: ProgressBar
+var _r_cd: ProgressBar
+var _combo_value := 0
+var _combo_bump: Tween
+var _objective_kind := ""
+var _loadout_sig := ""
+var _weapon_title: Label
+var _passive_title: Label
+var _weapon_icons: Array[CardIconView] = []
+var _passive_icons: Array[CardIconView] = []
+var _resource_lbl: Label
+var _wallet_lbl: Label
+var _grace_lbl: Label
+var _reroll_btn: Button
+var _banner_life := 0.0
+var _banner_priority := 0
+var _banner_star: CardIconView
+
 
 func _ready() -> void:
+	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_bold = UiThemeHelper.candy_font(700)
+	# Some platforms render emoji as empty boxes. The HUD draws its own badges.
+	_symbols = RegEx.create_from_string("[\\x{1F000}-\\x{1FAFF}\\x{FE0F}\\x{2600}-\\x{26FF}\\x{2700}-\\x{27FF}\\x{2300}-\\x{23FF}\\x{2B00}-\\x{2BFF}]")
 	_build_hud()
+
+
+func _plain(value: String) -> String:
+	return _symbols.sub(value.replace("➜", "→"), "", true).strip_edges()
+
+
+func _time(seconds: float) -> String:
+	var whole := maxi(0, int(seconds))
+	return "%02d:%02d" % [whole / 60, whole % 60]
+
+
+func _row(parent: Control, gap: int = 8) -> HBoxContainer:
+	var box := HBoxContainer.new()
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.add_theme_constant_override("separation", gap)
+	parent.add_child(box)
+	return box
+
+
+func _column(parent: Control, gap: int = 5) -> VBoxContainer:
+	var box := VBoxContainer.new()
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.add_theme_constant_override("separation", gap)
+	parent.add_child(box)
+	return box
+
+
+func _label(parent: Control, caption: String, pixels: int = 14, tint: Color = PAPER, bold: bool = false) -> Label:
+	var label := Label.new()
+	label.text = caption
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.add_theme_font_size_override("font_size", pixels)
+	label.add_theme_color_override("font_color", tint)
+	if bold:
+		label.add_theme_font_override("font", _bold)
+	parent.add_child(label)
+	return label
+
+
+func _paragraph(parent: Control, caption: String, pixels: int = 14, tint: Color = PAPER) -> Label:
+	var label := _label(parent, caption, pixels, tint)
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return label
+
+
+func _panel(parent: Control, edge: Color = EDGE, pad: int = 10, bg: Color = Color("#251c41", 0.94), radius: int = 16) -> PanelContainer:
+	var panel := PanelContainer.new()
+	var style := UiThemeHelper.make_panel_box(bg, edge, 2, radius, pad)
+	style.shadow_color = Color("#160e29", 0.28)
+	style.shadow_size = 3
+	style.shadow_offset = Vector2(0, 3)
+	panel.add_theme_stylebox_override("panel", style)
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(panel)
+	return panel
+
+
+func _meter(parent: Control, tint: Color, height: float) -> ProgressBar:
+	var meter := ProgressBar.new()
+	meter.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	meter.show_percentage = false
+	meter.min_value = 0.0
+	meter.max_value = 1.0
+	meter.step = 0.0
+	meter.custom_minimum_size.y = height
+	meter.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	meter.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	meter.add_theme_stylebox_override("background", UiThemeHelper.make_panel_box(Color("#51416f"), Color.TRANSPARENT, 0, 6, 0))
+	meter.add_theme_stylebox_override("fill", UiThemeHelper.make_panel_box(tint, Color.TRANSPARENT, 0, 6, 0))
+	parent.add_child(meter)
+	return meter
+
+
+func _button(parent: Control, caption: String, action: Callable, accent: Color = Color.TRANSPARENT, height: int = 34) -> Button:
+	var button := Button.new()
+	button.text = caption
+	# Clicking a HUD button must never capture the Space, Enter or Tab shortcuts.
+	button.focus_mode = Control.FOCUS_NONE
+	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	button.custom_minimum_size.y = height
+	button.add_theme_font_size_override("font_size", 13 if height < 34 else 15)
+	button.add_theme_font_override("font", _bold)
+	var solid: bool = accent.a > 0
+	var base := accent if solid else PLUM
+	for state in ["normal", "hover", "pressed", "disabled"]:
+		var bg: Color = base
+		var fg: Color = INK if solid else PAPER
+		var stroke: Color = base if solid else EDGE
+		match state:
+			"hover":
+				bg = base.lightened(0.16)
+				stroke = PAPER
+			"pressed":
+				bg = base.darkened(0.10)
+				stroke = MINT
+			"disabled":
+				bg = PLUM
+				fg = MUTED
+				stroke = PLUM
+		var box := UiThemeHelper.make_panel_box(bg, stroke, 2, 11, 10)
+		box.content_margin_top = 3
+		box.content_margin_bottom = 3
+		button.add_theme_stylebox_override(state, box)
+		button.add_theme_color_override("font_color" if state == "normal" else "font_%s_color" % state, fg)
+	button.pressed.connect(action)
+	parent.add_child(button)
+	return button
+
+
+## Independent anchors keep the objective truly centred, regardless of the
+## length of a player's name, money counters, or current tutorial.
+func _pin(control: Control, x: float, y: float, dx: float, dy: float) -> void:
+	control.anchor_left = x
+	control.anchor_right = x
+	control.anchor_top = y
+	control.anchor_bottom = y
+	control.grow_horizontal = Control.GROW_DIRECTION_BOTH if x == 0.5 else (Control.GROW_DIRECTION_BEGIN if x == 1 else Control.GROW_DIRECTION_END)
+	control.grow_vertical = Control.GROW_DIRECTION_BOTH if y == 0.5 else (Control.GROW_DIRECTION_BEGIN if y == 1 else Control.GROW_DIRECTION_END)
+	control.offset_left = dx
+	control.offset_right = dx
+	control.offset_top = dy
+	control.offset_bottom = dy
 
 
 func _build_hud() -> void:
 	floating_damage_layer = Control.new()
-	floating_damage_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	floating_damage_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(floating_damage_layer)
+	floating_damage_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
-	var top_margin := MarginContainer.new()
-	top_margin.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
-	top_margin.add_theme_constant_override("margin_left", 16)
-	top_margin.add_theme_constant_override("margin_right", 16)
-	top_margin.add_theme_constant_override("margin_top", 12)
-	top_margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(top_margin)
-
-	var top_row := HBoxContainer.new()
-	top_row.add_theme_constant_override("separation", 12)
-	top_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_margin.add_child(top_row)
-
-	# Top-Left: Clock + Economy/Interest/Luck + Active Synergy Traits!
-	var left_stack := VBoxContainer.new()
-	left_stack.add_theme_constant_override("separation", 6)
-	left_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_row.add_child(left_stack)
-
-	var clock_panel := PanelContainer.new()
-	clock_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.06, 0.09, 0.18, 0.90), Color("#4deeea"), 1, 10, 9)
-	)
-	var clock_row := HBoxContainer.new()
-	clock_row.add_theme_constant_override("separation", 10)
-	clock_panel.add_child(clock_row)
-
-	_timer_lbl = Label.new()
-	_timer_lbl.text = "00:00"
-	_timer_lbl.add_theme_font_size_override("font_size", 21)
-	clock_row.add_child(_timer_lbl)
-
-	_wave_lbl = Label.new()
-	_wave_lbl.text = "第 1 波"
-	_wave_lbl.add_theme_color_override("font_color", Color("#9ab0d6"))
-	clock_row.add_child(_wave_lbl)
-	left_stack.add_child(clock_panel)
-
-	var econ_panel := PanelContainer.new()
-	econ_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.08, 0.10, 0.20, 0.92), Color("#ffc845"), 1, 9, 8)
-	)
-	var e_vbox := VBoxContainer.new()
-	e_vbox.add_theme_constant_override("separation", 4)
-	econ_panel.add_child(e_vbox)
-
-	var econ_row := HBoxContainer.new()
-	econ_row.add_theme_constant_override("separation", 10)
-	_credits_lbl = Label.new()
-	_credits_lbl.add_theme_color_override("font_color", Color("#ffe066"))
-	_credits_lbl.add_theme_font_size_override("font_size", 13)
-	econ_row.add_child(_credits_lbl)
-
-	_interest_lbl = Label.new()
-	_interest_lbl.hide()
-	_interest_lbl.add_theme_color_override("font_color", Color("#38f2af"))
-	_interest_lbl.add_theme_font_size_override("font_size", 12)
-	econ_row.add_child(_interest_lbl)
-
-	_luck_lbl = Label.new()
-	_luck_lbl.add_theme_color_override("font_color", Color("#c77dff"))
-	_luck_lbl.add_theme_font_size_override("font_size", 12)
-	econ_row.add_child(_luck_lbl)
-	e_vbox.add_child(econ_row)
-
-	_traits_lbl = Label.new()
+	var left := _column(self, 7)
+	_pin(left, 0, 0, 18, 14)
+	var clock := _column(_panel(left, MINT, 11), 5)
+	var clock_row := _row(clock, 9)
+	clock_row.add_child(CardIconView.make_star(33))
+	_timer_lbl = _label(clock_row, "00:00", 24, PAPER, true)
+	_wave_lbl = _label(clock_row, "第 1 波", 14, MINT, true)
+	_clock_bar = _meter(clock, MINT, 5)
+	var wallet := _row(clock, 12)
+	_credits_lbl = _label(wallet, "", 14, GOLD, true)
+	_interest_lbl = _label(wallet, "", 13, MINT)
+	_luck_lbl = _label(wallet, "", 13, LILAC)
+	_traits_lbl = _label(clock, "", 13, PINK, true)
 	_traits_lbl.hide()
-	_traits_lbl.add_theme_color_override("font_color", Color("#cbd5e1"))
-	_traits_lbl.add_theme_font_size_override("font_size", 11)
-	e_vbox.add_child(_traits_lbl)
-	left_stack.add_child(econ_panel)
 
-	_squad_panel = PanelContainer.new()
-	_squad_panel.visible = false
-	_squad_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.06, 0.12, 0.18, 0.92), Color("#38f2af"), 1, 9, 7)
-	)
-	_squad_lbl = Label.new()
-	_squad_lbl.add_theme_color_override("font_color", Color("#72efdd"))
-	_squad_lbl.add_theme_font_size_override("font_size", 11)
-	var squad_stack := VBoxContainer.new()
-	_squad_panel.add_child(squad_stack)
-	squad_stack.add_child(_squad_lbl)
-	_squad_scaling_lbl = Label.new()
-	_squad_scaling_lbl.add_theme_color_override("font_color", Color("#ffd166"))
-	_squad_scaling_lbl.add_theme_font_size_override("font_size", 11)
-	squad_stack.add_child(_squad_scaling_lbl)
-	left_stack.add_child(_squad_panel)
+	_squad_panel = _panel(left)
+	_squad_panel.hide()
+	var squad := _column(_squad_panel, 3)
+	_squad_lbl = _label(squad, "", 13, MINT)
+	_squad_scaling_lbl = _label(squad, "", 12, GOLD)
 
-	var center_spacer := Control.new()
-	center_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	center_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_row.add_child(center_spacer)
+	_combo_panel = _panel(left, PINK, 8)
+	_combo_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_combo_panel.hide()
+	var combo := _column(_combo_panel, 2)
+	var streak := _row(combo)
+	streak.add_child(CardIconView.make_star(31, PINK))
+	_combo_lbl = _label(streak, "", 21, GOLD, true)
+	_combo_bar = _meter(combo, PINK, 5)
+	_combo_hint = _label(combo, "", 12, MUTED)
 
-	_obj_panel = PanelContainer.new()
-	_obj_panel.custom_minimum_size = Vector2(450, 0)
-	_obj_panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
-	_obj_panel.visible = false
-	_obj_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.10, 0.06, 0.16, 0.94), Color("#ff3b6b"), 2, 10, 10)
-	)
-	var obj_vbox := VBoxContainer.new()
-	obj_vbox.add_theme_constant_override("separation", 4)
-	_obj_panel.add_child(obj_vbox)
-
-	var obj_head := HBoxContainer.new()
-	_obj_title = Label.new()
-	_obj_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_obj_title.add_theme_font_size_override("font_size", 14)
-	obj_head.add_child(_obj_title)
-	_obj_detail = Label.new()
-	_obj_detail.add_theme_color_override("font_color", Color("#ffe066"))
-	_obj_detail.add_theme_font_size_override("font_size", 12)
-	obj_head.add_child(_obj_detail)
-	obj_vbox.add_child(obj_head)
-
-	_obj_bar = ProgressBar.new()
-	_obj_bar.show_percentage = false
-	_obj_bar.max_value = 100.0
-	_obj_bar.custom_minimum_size = Vector2(0, 10)
-	_obj_bar.add_theme_stylebox_override("fill", UiThemeHelper.make_panel_box(Color("#ff3b6b"), Color.TRANSPARENT, 0, 4, 0))
-	obj_vbox.add_child(_obj_bar)
-	top_row.add_child(_obj_panel)
-
-	var right_spacer := Control.new()
-	right_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	right_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_row.add_child(right_spacer)
-
-	# Top-Right: Meta Gold + Kills + Radar
-	var right_stack := VBoxContainer.new()
-	right_stack.add_theme_constant_override("separation", 8)
-	right_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_row.add_child(right_stack)
-
-	var right_bar := HBoxContainer.new()
-	right_bar.add_theme_constant_override("separation", 8)
-	right_stack.add_child(right_bar)
-
-	_gold_lbl = Label.new()
-	_gold_lbl.text = "🪙 局外金 0"
-	_gold_lbl.add_theme_color_override("font_color", Color("#9ab0d6"))
-	_gold_lbl.add_theme_font_size_override("font_size", 12)
-	right_bar.add_child(_gold_lbl)
-
-	_kill_lbl = Label.new()
-	_kill_lbl.text = " 👾 0 "
-	right_bar.add_child(_kill_lbl)
-
-	_mute_btn = Button.new()
-	_mute_btn.text = "🔊"
-	_mute_btn.pressed.connect(func() -> void: mute_toggle_requested.emit())
-	right_bar.add_child(_mute_btn)
-
-	var pause_btn := Button.new()
-	pause_btn.text = "📖 图鉴/配方 [Space]"
-	pause_btn.pressed.connect(func() -> void: pause_toggle_requested.emit())
-	right_bar.add_child(pause_btn)
-
-	var radar_holder := HBoxContainer.new()
-	radar_holder.alignment = BoxContainer.ALIGNMENT_END
-	radar_holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var right := _column(self, 8)
+	_pin(right, 1, 0, -18, 14)
+	var controls := _row(right, 6)
+	controls.alignment = BoxContainer.ALIGNMENT_END
+	var stats := _row(_panel(controls, EDGE, 5), 10)
+	_gold_lbl = _label(stats, "", 13, GOLD, true)
+	_kill_lbl = _label(stats, "", 13, PAPER, true)
+	_mute_btn = _button(controls, "", func() -> void: mute_toggle_requested.emit(), Color.TRANSPARENT, 31)
+	set_mute_icon(false)
+	_button(controls, "图鉴  Space", func() -> void: pause_toggle_requested.emit(), Color.TRANSPARENT, 31)
+	_build_tutorial_objective(right)
 	radar = MinimapRadar.new()
-	radar_holder.add_child(radar)
-	right_stack.add_child(radar_holder)
-	_build_tutorial_objective(right_stack)
+	radar.size_flags_horizontal = Control.SIZE_SHRINK_END
+	right.add_child(radar)
 
-	_banner_panel = PanelContainer.new()
-	_banner_panel.visible = false
-	_banner_panel.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	_banner_panel.position = Vector2(-260, 96)
-	_banner_panel.custom_minimum_size = Vector2(520, 0)
-	_banner_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_banner_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.06, 0.10, 0.22, 0.94), Color("#ffc845"), 2, 10, 12)
-	)
-	var b_vbox := VBoxContainer.new()
-	_banner_main = Label.new()
-	_banner_main.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_banner_main.add_theme_font_size_override("font_size", 16)
-	b_vbox.add_child(_banner_main)
-	_banner_sub = Label.new()
-	_banner_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_banner_sub.add_theme_color_override("font_color", Color("#9ab0d6"))
-	_banner_sub.add_theme_font_size_override("font_size", 12)
-	b_vbox.add_child(_banner_sub)
-	_banner_panel.add_child(b_vbox)
-	add_child(_banner_panel)
+	var notices := _column(self, 8)
+	_pin(notices, 0.5, 0, 0, 14)
+	_obj_panel = _panel(notices, PINK, 10)
+	_obj_panel.custom_minimum_size.x = 548
+	_obj_panel.hide()
+	var objective := _column(_obj_panel, 2)
+	_obj_title = _label(objective, "", 17, PAPER, true)
+	_obj_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_obj_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_obj_detail = _paragraph(objective, "", 14, MUTED)
+	_obj_detail.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_obj_bar = _meter(objective, PINK, 9)
 
-	# Bottom MOBA Dock
-	var bot_margin := MarginContainer.new()
-	bot_margin.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	bot_margin.add_theme_constant_override("margin_left", 18)
-	bot_margin.add_theme_constant_override("margin_right", 18)
-	bot_margin.add_theme_constant_override("margin_bottom", 12)
-	add_child(bot_margin)
+	_banner_panel = _panel(notices, GOLD, 10)
+	_banner_panel.custom_minimum_size.x = 548
+	_banner_panel.hide()
+	var banner := _row(_banner_panel)
+	_banner_star = CardIconView.make_star(38)
+	banner.add_child(_banner_star)
+	var words := _column(banner, 1)
+	words.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_banner_main = _label(words, "", 16, GOLD, true)
+	_banner_main.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_banner_sub = _paragraph(words, "", 13, PAPER)
+	_build_dock()
+	_modal_overlay = _make_centered_overlay()
+	_modal_box = _modal_overlay.get_meta("box")
+	_pause_overlay = _make_centered_overlay()
+	_pause_box = _pause_overlay.get_meta("box")
+	_result_overlay = _make_centered_overlay()
+	_result_box = _result_overlay.get_meta("box")
 
-	var dock_panel := PanelContainer.new()
-	dock_panel.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.06, 0.09, 0.18, 0.92), Color(0.30, 0.93, 0.92, 0.35), 1, 14, 12)
-	)
-	bot_margin.add_child(dock_panel)
 
-	var dock_row := HBoxContainer.new()
-	dock_row.add_theme_constant_override("separation", 14)
-	dock_panel.add_child(dock_row)
-
-	var w_col := VBoxContainer.new()
-	w_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var w_title := Label.new()
-	w_title.text = "武器 (5)"
-	w_title.add_theme_color_override("font_color", Color("#9ab0d6"))
-	w_title.add_theme_font_size_override("font_size", 11)
-	w_col.add_child(w_title)
-
-	var w_grid := GridContainer.new()
-	w_grid.columns = 5
-	w_grid.add_theme_constant_override("h_separation", 6)
-	for _i in range(SimWorld.MAX_WEAPON_SLOTS):
-		var sp := PanelContainer.new()
-		sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		sp.custom_minimum_size = Vector2(70, 44)
-		var sl := Label.new()
-		sl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		sl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		sl.add_theme_font_size_override("font_size", 11)
-		sp.add_child(sl)
-		w_grid.add_child(sp)
-		_weapon_slot_panels.append(sp)
-		_weapon_slot_labels.append(sl)
-	w_col.add_child(w_grid)
-	dock_row.add_child(w_col)
-
-	var c_col := VBoxContainer.new()
-	c_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	c_col.size_flags_stretch_ratio = 1.2
-	c_col.add_theme_constant_override("separation", 5)
-
-	var exp_row := HBoxContainer.new()
-	exp_row.add_theme_constant_override("separation", 8)
-	_lv_lbl = Label.new()
-	_lv_lbl.text = "Lv.1"
-	_lv_lbl.add_theme_color_override("font_color", Color("#4deeea"))
-	exp_row.add_child(_lv_lbl)
-
-	_exp_bar = ProgressBar.new()
-	_exp_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_exp_bar.custom_minimum_size = Vector2(0, 10)
-	_exp_bar.show_percentage = false
-	_exp_bar.max_value = 100.0
-	_exp_bar.add_theme_stylebox_override("fill", UiThemeHelper.make_panel_box(Color("#ff4fd8"), Color.TRANSPARENT, 0, 4, 0))
-	exp_row.add_child(_exp_bar)
-
-	_aim_btn = Button.new()
-	_aim_btn.text = "🎯 自动瞄准 [C]"
-	_aim_btn.pressed.connect(func() -> void: aim_mode_toggle_requested.emit())
-	exp_row.add_child(_aim_btn)
-	c_col.add_child(exp_row)
-
+func _build_dock() -> void:
+	var dock := _row(self, 10)
+	_pin(dock, 0.5, 1, 0, -12)
+	_build_slots(dock, true)
+	var center := _panel(dock, MINT, 10)
+	center.custom_minimum_size.x = 480
+	var vitals := _column(center, 4)
+	vitals.alignment = BoxContainer.ALIGNMENT_CENTER
+	var status := _row(vitals, 9)
+	_lv_lbl = _label(status, "Lv.1", 15, GOLD, true)
+	_exp_bar = _meter(status, LILAC, 8)
+	_resource_lbl = _label(status, "", 13, PINK, true)
+	_aim_btn = _button(status, "自动瞄准  C", func() -> void: aim_mode_toggle_requested.emit(), Color.TRANSPARENT, 28)
+	_aim_btn.tooltip_text = "按 C 或鼠标右键切换瞄准模式"
 	_hp_widget = ChampionHealthBar.new()
 	_hp_widget.style = ChampionHealthBar.BarStyle.HUD_BOTTOM
-	c_col.add_child(_hp_widget)
+	vitals.add_child(_hp_widget)
 
-	var skill_row := HBoxContainer.new()
-	skill_row.add_theme_constant_override("separation", 10)
-	_skill_e_lbl = Label.new()
-	_skill_e_lbl.text = "[E] 3级解锁"
-	skill_row.add_child(_skill_e_lbl)
-
-	_skill_r_lbl = Label.new()
-	_skill_r_lbl.text = "[R] 6级解锁"
-	skill_row.add_child(_skill_r_lbl)
-
-	_stats_lbl = Label.new()
-	_stats_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var skills := _row(vitals, 12)
+	var skill_e := _column(skills, 0)
+	var skill_r := _column(skills, 0)
+	_skill_e_lbl = _label(skill_e, "", 14, PAPER, true)
+	_skill_e_lbl.custom_minimum_size.x = 101
+	_skill_r_lbl = _label(skill_r, "", 14, PAPER, true)
+	_skill_r_lbl.custom_minimum_size.x = 93
+	_e_cd = _meter(skill_e, MINT, 4)
+	_r_cd = _meter(skill_r, MINT, 4)
+	_stats_lbl = _label(skills, "", 12, MUTED)
 	_stats_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_stats_lbl.add_theme_color_override("font_color", Color("#9ab0d6"))
-	_stats_lbl.add_theme_font_size_override("font_size", 11)
-	skill_row.add_child(_stats_lbl)
-	c_col.add_child(skill_row)
-	dock_row.add_child(c_col)
+	_stats_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_build_slots(dock, false)
 
-	var p_col := VBoxContainer.new()
-	p_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var p_title := Label.new()
-	p_title.text = "被动属性 (6)"
-	p_title.add_theme_color_override("font_color", Color("#9ab0d6"))
-	p_title.add_theme_font_size_override("font_size", 11)
-	p_col.add_child(p_title)
 
-	var p_grid := GridContainer.new()
-	p_grid.columns = 6
-	p_grid.add_theme_constant_override("h_separation", 6)
-	for _i in range(SimWorld.MAX_PASSIVE_SLOTS):
-		var sp := PanelContainer.new()
-		sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		sp.custom_minimum_size = Vector2(58, 44)
-		var sl := Label.new()
-		sl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		sl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		sl.add_theme_font_size_override("font_size", 11)
-		sp.add_child(sl)
-		p_grid.add_child(sp)
-		_passive_slot_panels.append(sp)
-		_passive_slot_labels.append(sl)
-	p_col.add_child(p_grid)
-	dock_row.add_child(p_col)
-
-	_modal_overlay = _make_centered_overlay()
-	_modal_box = _modal_overlay.get_meta("box") as VBoxContainer
-	add_child(_modal_overlay)
-
-	_pause_overlay = _make_centered_overlay()
-	_pause_box = _pause_overlay.get_meta("box") as VBoxContainer
-	add_child(_pause_overlay)
-
-	_result_overlay = _make_centered_overlay()
-	_result_box = _result_overlay.get_meta("box") as VBoxContainer
-	add_child(_result_overlay)
+func _build_slots(dock: HBoxContainer, weapons: bool) -> void:
+	var frame := _panel(dock, EDGE, 9)
+	frame.custom_minimum_size.x = 418 if weapons else 405
+	var stack := _column(frame, 4)
+	stack.alignment = BoxContainer.ALIGNMENT_CENTER
+	var title := _label(stack, "", 13, PAPER, true)
+	if weapons:
+		_weapon_title = title
+	else:
+		_passive_title = title
+	var slots := _row(stack, 5)
+	var count := SimWorld.MAX_WEAPON_SLOTS if weapons else SimWorld.MAX_PASSIVE_SLOTS
+	for _i in range(count):
+		var slot := _panel(slots, EDGE, 3, PLUM, 10)
+		slot.custom_minimum_size = Vector2(75 if weapons else 60, 67)
+		slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var contents := _column(slot, 0)
+		contents.alignment = BoxContainer.ALIGNMENT_CENTER
+		var icon := CardIconView.new()
+		icon.custom_minimum_size = Vector2(34, 34)
+		icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		contents.add_child(icon)
+		var text := _label(contents, "", 12, MUTED, true)
+		text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		if weapons:
+			_weapon_slot_panels.append(slot)
+			_weapon_slot_labels.append(text)
+			_weapon_icons.append(icon)
+		else:
+			_passive_slot_panels.append(slot)
+			_passive_slot_labels.append(text)
+			_passive_icons.append(icon)
 
 
 func _make_centered_overlay() -> ColorRect:
-	var backdrop := ColorRect.new()
-	backdrop.color = Color(0.03, 0.05, 0.12, 0.82)
-	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	backdrop.visible = false
-
+	var overlay := ColorRect.new()
+	overlay.color = Color("#150e29", 0.74)
+	add_child(overlay)
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	overlay.hide()
 	var center := CenterContainer.new()
-	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	backdrop.add_child(center)
+	overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var frame := _panel(center, EDGE, 20, INK, 25)
+	var box := _column(frame, 14)
+	overlay.set_meta("box", box)
+	return overlay
 
-	var card := PanelContainer.new()
-	card.custom_minimum_size = Vector2(960, 0)
-	card.add_theme_stylebox_override(
-		"panel",
-		UiThemeHelper.make_panel_box(Color(0.07, 0.10, 0.22, 0.97), Color("#4deeea"), 2, 16, 20)
-	)
-	center.add_child(card)
 
-	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 12)
-	card.add_child(vbox)
-	backdrop.set_meta("box", vbox)
-	return backdrop
+func _prepare(box: VBoxContainer, width: int, edge: Color, compact: bool = false) -> void:
+	for child in box.get_children():
+		box.remove_child(child)
+		child.queue_free()
+	box.add_theme_constant_override("separation", 6 if compact else 14)
+	var frame := box.get_parent() as PanelContainer
+	var style := frame.get_theme_stylebox("panel") as StyleBoxFlat
+	style.border_color = edge
+	style.set_content_margin_all(9 if compact else 22)
+	frame.custom_minimum_size = Vector2(width, 0)
+	# Let the parent place the panel even when consecutive decisions have
+	# the same minimum size (lock, unlock or reroll). For online choices,
+	# leave the arena centre and the squad strip clear.
+	var center := frame.get_parent() as CenterContainer
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	if compact:
+		center.anchor_bottom = 0
+		center.offset_left = 156
+		center.offset_top = 104
+		center.offset_bottom = 104
 
 
 func _build_tutorial_objective(parent: VBoxContainer) -> void:
-	_tutorial_panel = PanelContainer.new()
-	_tutorial_panel.custom_minimum_size.x = 308.0
+	_tutorial_panel = _panel(parent, GOLD)
+	_tutorial_panel.custom_minimum_size.x = 340
 	_tutorial_panel.size_flags_horizontal = Control.SIZE_SHRINK_END
-	_tutorial_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_tutorial_panel.hide()
-	_tutorial_panel.add_theme_stylebox_override("panel",
-		UiThemeHelper.make_panel_box(Color("#19243b"), Color("#ffe066"), 2, 9, 10))
-	parent.add_child(_tutorial_panel)
-	parent.move_child(_tutorial_panel, 1)
-
-	var content := VBoxContainer.new()
-	_tutorial_panel.add_child(content)
-	_tutorial_title = Label.new()
-	_tutorial_title.add_theme_color_override("font_color", Color("#ffe066"))
+	var content := _column(_tutorial_panel)
+	_tutorial_title = _label(content, "", 16, GOLD, true)
 	_tutorial_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	content.add_child(_tutorial_title)
-	_tutorial_detail = Label.new()
-	_tutorial_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_tutorial_detail.add_theme_font_size_override("font_size", 13)
-	content.add_child(_tutorial_detail)
-	_tutorial_progress = ProgressBar.new()
-	_tutorial_progress.show_percentage = false
-	_tutorial_progress.max_value = 1.0
-	_tutorial_progress.step = 0.0
-	_tutorial_progress.custom_minimum_size.y = 7.0
-	_tutorial_progress.add_theme_stylebox_override("fill",
-		UiThemeHelper.make_panel_box(Color("#ffe066"), Color.TRANSPARENT, 0, 4, 0))
-	content.add_child(_tutorial_progress)
-	_tutorial_skip_btn = _make_tutorial_skip_button()
+	_tutorial_detail = _paragraph(content, "", 14)
+	_tutorial_progress = _meter(content, GOLD, 7)
+	_tutorial_skip_btn = _make_tutorial_skip_button(content)
 	_tutorial_skip_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
-	content.add_child(_tutorial_skip_btn)
 
 
-func _make_tutorial_skip_button() -> Button:
-	var button := Button.new()
-	button.text = "⏭ 跳过本步"
-	button.pressed.connect(func() -> void: tutorial_skip_step_requested.emit())
-	return button
+func _make_tutorial_skip_button(parent: Control) -> Button:
+	return _button(parent, "跳过这一步", func() -> void: tutorial_skip_step_requested.emit(), Color.TRANSPARENT, 30)
 
 
 func reset_for_new_match() -> void:
@@ -484,658 +456,649 @@ func reset_for_new_match() -> void:
 	_shown_modal_sig = ""
 	_shown_outcome = ""
 	_pause_rendered = false
-	_modal_overlay.visible = false
-	_pause_overlay.visible = false
-	_result_overlay.visible = false
-	_banner_panel.visible = false
-	_tutorial_panel.hide()
+	_objective_kind = ""
+	_loadout_sig = ""
+	_combo_value = 0
+	_banner_timer = 0
+	_banner_priority = 0
+	for panel in [_modal_overlay, _pause_overlay, _result_overlay, _banner_panel, _tutorial_panel, _combo_panel, _obj_panel]:
+		panel.hide()
 
 
 func set_mute_icon(is_muted: bool) -> void:
-	_mute_btn.text = "🔇" if is_muted else "🔊"
+	_mute_btn.text = "静音  M" if is_muted else "有声  M"
+	_mute_btn.tooltip_text = "按 M 打开声音" if is_muted else "按 M 静音"
 
 
 func show_banner(ev: Dictionary) -> void:
-	_banner_panel.visible = true
-	_banner_main.text = str(ev.get("text", ""))
-	_banner_sub.text = str(ev.get("subtext", ""))
-	_banner_sub.visible = _banner_sub.text != ""
-	_banner_timer = 3.6
+	var tone: String = str(ev.get("tone", "info"))
+	var priority := int({"boss": 3, "warning": 2, "evolve": 1}.get(tone, 0))
+	if _banner_timer > 1.0 and priority < _banner_priority:
+		return
+	_banner_priority = priority
+	var tint: Color = [MINT, GOLD, PINK, PINK][priority]
+	_banner_main.text = _plain(str(ev.get("text", "")))
+	_banner_main.add_theme_color_override("font_color", tint)
+	_banner_sub.text = _plain(str(ev.get("subtext", "")))
+	_banner_sub.visible = not _banner_sub.text.is_empty()
+	(_banner_panel.get_theme_stylebox("panel") as StyleBoxFlat).border_color = tint
+	_banner_star.accent_color = tint
+	_banner_star.queue_redraw()
+	_banner_life = 3.5 if priority >= 2 else 2.65
+	_banner_timer = _banner_life
+	_banner_panel.modulate.a = 1.0
+	_banner_panel.show()
 
 
 func update_hud(world: SimWorld, local_pid: String, is_paused: bool, dt: float) -> void:
-	if _banner_timer > 0.0:
-		_banner_timer -= dt
-		if _banner_timer <= 0.0:
-			_banner_panel.visible = false
-
-	radar.update_radar(world, local_pid)
-
-	var mins: int = int(world.elapsed_time) / 60
-	var secs: int = int(world.elapsed_time) % 60
-	var bmins: int = int(world.target_boss_time) / 60
-	var bsecs: int = int(world.target_boss_time) % 60
-	var d_badge: String = "💀极难" if world.difficulty_id == "extreme" else ("🔥困难" if world.difficulty_id == "hard" else "📖剧情")
-	_timer_lbl.text = "%02d:%02d" % [mins, secs]
-	_wave_lbl.text = ("[%s] 🔒 20m锁场统帅决战" % d_badge) if world.boss_spawned else ("[%s] 第 %d 波 · %02d:%02d 决战" % [d_badge, world.wave_index, bmins, bsecs])
-
 	var p: Dictionary = world.get_player(local_pid)
-	var p_credits: int = int(p["credits"])
-	var p_reroll: int = int(p["reroll_cost"])
-	var p_locked: Dictionary = p["locked_choice"]
-	var p_modals: Array = world.get_player_modals(local_pid)
-
-	var next_interest: int = world.get_interest_payout(p)
-	_credits_lbl.text = "⚡ 搜卡币 %d" % p_credits
-	_interest_lbl.visible = next_interest > 0
-	_interest_lbl.text = "利息 +%d (%.0fs)" % [next_interest, ceilf(world.interest_timer)]
-	_luck_lbl.text = "🎲 幸运 %d" % roundi(float(p["stats"]["luck"]))
-
-	if world.is_coop or world.players.size() > 1 or NetworkManager.is_online():
-		_squad_panel.visible = true
-		var sq_lines: Array[String] = []
-		if NetworkManager.is_online():
-			var ping_txt: String = ("%dms" % NetworkManager.ping_ms) if NetworkManager.ping_ms > 0 else "直连"
-			sq_lines.append("🌐 房间 #%s (%s)" % [NetworkManager.room_code, ping_txt])
-		for ally in world.players:
-			var aname: String = str(ally["name"])
-			var cname: String = str(GameCatalog.CHAMPIONS[str(ally["champion_id"])]["name"])
-			var alv: int = int(ally["level"])
-			if bool(ally["dead"]):
-				sq_lines.append("🆘%s[%s Lv.%d]:倒地(%d%%)" % [aname, cname, alv, roundi(float(ally["revive_progress"]) * 100.0)])
-			else:
-				var hp_pct: int = roundi(clampf(float(ally["hp"]) / maxf(1.0, float(ally["stats"]["max_hp"])), 0.0, 1.0) * 100.0)
-				var shield_text: String = " +%d盾" % ceili(float(ally["shield"])) if float(ally["shield"]) > 0.0 else ""
-				sq_lines.append("%s[%s Lv.%d]:%d%%%s" % [aname, cname, alv, hp_pct, shield_text])
-		_squad_lbl.text = "\n".join(sq_lines)
-		var cscale: Dictionary = world.get_coop_scaling()
-		_squad_scaling_lbl.text = "👥 %d人联机 · 血量 ×%.2f · 伤害 ×%.2f · 怪潮 ×%.2f" % [
-			world.players.size(), float(cscale["mob_hp_mul"]), float(cscale["dmg_mul"]), float(cscale["spawn_rate_mul"]),
-		]
-	else:
-		_squad_panel.visible = false
-
-	# Format Synergy Trait Badges
-	var trait_parts: Array[String] = []
-	var t_counts: Dictionary = p["traits"]
-	for tid in GameCatalog.SYNERGY_TRAITS.keys():
-		var cnt: int = int(t_counts.get(tid, 0))
-		if cnt >= 2:
-			var tname: String = str(GameCatalog.SYNERGY_TRAITS[tid]["name"])
-			trait_parts.append("%s(%d)" % [tname, 4 if cnt >= 4 else 2])
-	_traits_lbl.visible = not trait_parts.is_empty()
-	_traits_lbl.text = "✨ 已激活羁绊：" + " · ".join(trait_parts)
-
-	_gold_lbl.text = "新兵训练营" if world.tutorial_mode else "🪙 局外金 %d" % world.get_settlement_gold(p)
-	_kill_lbl.text = " 👾 %d " % int(p["kills"])
-
-	var obj: Dictionary = world.get_active_objective()
-	_tutorial_panel.visible = world.tutorial_mode
-	if world.tutorial_mode:
-		_obj_panel.hide()
-		_wave_lbl.text = "幻灵新兵训练 · 阶段 %d/4" % int(obj["phase"])
-		_tutorial_title.text = str(obj["title"])
-		_tutorial_detail.text = str(obj["detail"])
-		_tutorial_progress.value = float(obj["progress"])
-		_tutorial_skip_btn.visible = world.outcome == "playing"
-	elif not obj.is_empty():
-		_obj_panel.visible = true
-		_obj_title.text = str(obj["title"])
-		_obj_detail.text = str(obj["detail"])
-		_obj_bar.value = float(obj["progress"]) * 100.0
-	else:
-		_obj_panel.visible = false
-
-	_hp_widget.update_state(p, {"resource": ChampionHealthBar.compute_hero_resource(world, p)}, dt)
-
-	var p_level: int = int(p["level"])
-	_lv_lbl.text = "Lv.%d" % p_level
-	_exp_bar.value = clampf((float(p["exp"]) / maxf(1.0, float(p["exp_to_next"]))) * 100.0, 0.0, 100.0)
-
-	var is_manual: bool = str(p["aim_mode"]) == "manual"
-	_aim_btn.text = "🖱️ 鼠标瞄准 [C]" if is_manual else "🎯 自动瞄准 [C]"
-	_aim_btn.modulate = Color("#ff4fd8") if is_manual else Color("#4deeea")
-
-	var cid_p: String = str(p["champion_id"])
-	var mech_suffix: String = ""
-	if cid_p == "xayah":
-		var f_cnt: int = 0
-		for f in world.feathers:
-			if f["owner_id"] == p["id"]:
-				f_cnt += 1
-		mech_suffix = " (%d羽)" % f_cnt
-	elif cid_p == "yasuo":
-		mech_suffix = " (剑意%d%% · %d层)" % [roundi(float(p["flow"])), int(p["e_charges"])]
-	elif cid_p == "riven":
-		var rw: Dictionary = world._find_weapon_slot(p, "riven_bunny")
-		var h_max: float = 3.0 if (not rw.is_empty() and bool(rw["evolved"])) else 4.4
-		mech_suffix = " (跳步%d%%)" % roundi(clampf(float(p["move_charge"]) / h_max, 0.0, 1.0) * 100.0)
-	elif cid_p == "jinx":
-		mech_suffix = " (🔥快感中!)" if float(p["passive_buff_timer"]) > 0.0 else (" (%d/40杀)" % int(p["jinx_kill_accum"]))
-
-	if p_level < 3:
-		_skill_e_lbl.text = "[E]%s 3级解锁" % mech_suffix
-		_skill_e_lbl.modulate = Color(1, 1, 1, 0.45)
-	elif cid_p == "briar" and float(p["frenzy_timer"]) > 0.0:
-		_skill_e_lbl.text = "[E] 🩸血莽失控!(按E打断 %.1fs)" % float(p["frenzy_timer"])
-		_skill_e_lbl.modulate = Color("#ff2a55")
-	elif cid_p == "yasuo" and int(p["e_charges"]) > 0:
-		_skill_e_lbl.text = "[E]%s 就绪" % mech_suffix
-		_skill_e_lbl.modulate = Color("#38f2af")
-	elif float(p["skill_e_cd"]) > 0.05:
-		_skill_e_lbl.text = "[E]%s %.1fs" % [mech_suffix, float(p["skill_e_cd"])]
-		_skill_e_lbl.modulate = Color("#ffc845")
-	else:
-		_skill_e_lbl.text = "[E]%s 就绪" % mech_suffix
-		_skill_e_lbl.modulate = Color("#38f2af")
-
-	if p_level < 6:
-		_skill_r_lbl.text = "[R] 6级解锁"
-		_skill_r_lbl.modulate = Color(1, 1, 1, 0.45)
-	elif float(p["skill_r_cd"]) > 0.05:
-		_skill_r_lbl.text = "[R] %.1fs" % float(p["skill_r_cd"])
-		_skill_r_lbl.modulate = Color("#ffc845")
-	else:
-		_skill_r_lbl.text = "[R] 必杀就绪"
-		_skill_r_lbl.modulate = Color("#38f2af")
-
-	_stats_lbl.text = "伤%d%% · 急%d · 暴%d%% · 甲%d · 速%.1f" % [
-		roundi(float(p["stats"]["damage_mul"]) * 100.0),
-		roundi(float(p["stats"]["ability_haste"])),
-		roundi(float(p["stats"]["crit_chance"]) * 100.0),
-		roundi(float(p["stats"]["armor"])),
-		float(p["stats"]["move_speed"]),
-	]
-
+	var modals := world.get_player_modals(local_pid)
+	var deciding := not modals.is_empty() and world.outcome == "playing"
+	if _banner_timer > 0.0 and (world.is_coop or not (deciding or is_paused)):
+		_banner_timer = maxf(0.0, _banner_timer - dt)
+		_banner_panel.modulate.a = minf(_banner_timer / 0.30, 1.0)
+	var objective: Dictionary = world.get_active_objective()
+	_banner_panel.visible = _banner_timer > 0 and not deciding and not is_paused and world.outcome == "playing"
+	radar.update_radar(world, local_pid, objective)
+	_update_clock(world, p)
+	_update_squad(world)
+	_update_objective(world, objective)
+	_update_vitals(world, p, dt)
 	_sync_loadout_slots(p)
+	_update_streak(p)
 
-	if not p_modals.is_empty():
-		var top_modal: Dictionary = p_modals[0]
-		var locked_key: String = SimWorld.get_choice_key(p_locked)
-		var sig: String = "%s_%d_%d_%s_%s" % [
-			str(top_modal["title"]),
-			p_credits,
-			p_reroll,
-			locked_key,
-			"coop" if world.is_coop else "solo",
-		]
-		for ch in top_modal["choices"]:
-			sig += "_%s_%s_%s" % [SimWorld.get_choice_key(ch), str(ch["subtitle"]), str(ch.get("gain_text", ""))]
+	if deciding:
+		var modal: Dictionary = modals[0]
+		# Income, cooldowns and incoming damage can change in co-op while
+		# the pointer is down. Never rebuild clickable choices for these.
+		var sig := str(modal.hash()) + ":" + SimWorld.get_choice_key(p["locked_choice"])
 		if sig != _shown_modal_sig:
 			_shown_modal_sig = sig
-			_render_modal(top_modal, world, p)
+			_render_modal(modal, world, p)
+		_update_wallet(p)
 	else:
 		_shown_modal_sig = ""
-		_modal_overlay.visible = false
+		_modal_overlay.hide()
 
-	if is_paused and p_modals.is_empty() and world.outcome == "playing":
+	if is_paused and not deciding and world.outcome == "playing":
 		if not _pause_rendered:
 			_pause_rendered = true
 			_render_pause_menu(world, p)
 	else:
 		_pause_rendered = false
-		_pause_overlay.visible = false
+		_pause_overlay.hide()
 
 	if world.outcome != "playing" and _shown_outcome != world.outcome:
 		_shown_outcome = world.outcome
 		_render_result_menu(world, p)
 
 
-func _sync_loadout_slots(p: Dictionary) -> void:
-	var wlist: Array = p["weapons"]
-	var plist: Array = p["passives"]
-	var owned_p: Dictionary = {}
-	for ps in plist:
-		owned_p[str(ps["id"])] = true
+func _update_clock(world: SimWorld, p: Dictionary) -> void:
+	_timer_lbl.text = _time(world.elapsed_time)
+	var badge := str(GameCatalog.DIFFICULTIES[world.difficulty_id]["name"])
+	var remaining := ceilf(world.target_boss_time - world.elapsed_time)
+	_clock_bar.visible = not world.boss_spawned and not world.tutorial_mode
+	_clock_bar.value = world.elapsed_time / maxf(1.0, world.target_boss_time)
+	_wave_lbl.text = "%s  ·  首领决战" % badge if world.boss_spawned else "%s  ·  第 %d 波  ·  %s 后决战" % [badge, world.wave_index, _time(remaining)]
+	_wave_lbl.modulate = PINK if world.boss_spawned or (remaining <= 10.0 and not world.tutorial_mode) else Color.WHITE
+	_credits_lbl.text = "搜卡币 %d" % int(p["credits"])
+	var payout: int = world.get_interest_payout(p)
+	_interest_lbl.visible = payout > 0
+	_interest_lbl.text = "利息 +%d / %ds" % [payout, ceili(world.interest_timer)]
+	_luck_lbl.text = "幸运 %d" % roundi(float(p["stats"]["luck"]))
+	_gold_lbl.text = "训练" if world.tutorial_mode else "局外金 %d" % world.get_settlement_gold(p)
+	_kill_lbl.text = "击败 %d" % int(p["kills"])
 
-	for i in range(SimWorld.MAX_WEAPON_SLOTS):
-		var lbl: Label = _weapon_slot_labels[i]
-		var pnl: PanelContainer = _weapon_slot_panels[i]
-		if i >= wlist.size():
-			lbl.text = "空武器"
-			lbl.modulate = Color(1, 1, 1, 0.28)
-			pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.05, 0.08, 0.16, 0.7), Color(1, 1, 1, 0.1), 1, 7, 3))
-			continue
-		var slot: Dictionary = wlist[i]
-		var wdef: Dictionary = GameCatalog.WEAPONS[str(slot["id"])]
-		var evolved: bool = bool(slot["evolved"])
-		var level: int = int(slot["level"])
-		var has_pair: bool = owned_p.has(str(wdef["paired_passive"]))
-		lbl.modulate = Color.WHITE
-		if evolved:
-			lbl.text = "%s\n★ 超武" % str(wdef["evolved_name"])
-			pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.20, 0.15, 0.05, 0.92), Color("#ffc845"), 2, 7, 3))
-		elif level >= 5 and has_pair:
-			lbl.text = "%s\n★ 捡金卡进化!" % str(wdef["name"])
-			pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.06, 0.20, 0.16, 0.92), Color("#38f2af"), 2, 7, 3))
+
+func _update_squad(world: SimWorld) -> void:
+	_squad_panel.visible = world.is_coop or world.players.size() > 1 or NetworkManager.is_online()
+	if not _squad_panel.visible:
+		return
+	var lines: Array[String] = []
+	if NetworkManager.is_online():
+		var ping := "%d ms" % NetworkManager.ping_ms if NetworkManager.ping_ms > 0 else "直连"
+		lines.append("房间 #%s  ·  %s" % [NetworkManager.room_code, ping])
+	for ally in world.players:
+		var champion: String = str(GameCatalog.CHAMPIONS[str(ally["champion_id"])]["name"])
+		var status: String
+		if bool(ally["dead"]):
+			status = "救援 %d%%" % roundi(float(ally["revive_progress"]) * 100.0)
 		else:
-			lbl.text = "%s\nLv.%d" % [str(wdef["name"]), level]
-			if has_pair:
-				lbl.text += " 🔗已配"
-			pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.06, 0.10, 0.20, 0.9), wdef["color"], 1, 7, 3))
+			var pct := clampf(float(ally["hp"]) / maxf(1.0, float(ally["stats"]["max_hp"])), 0.0, 1.0)
+			status = "%d%%" % roundi(pct * 100.0)
+			if float(ally["shield"]) > 0.0:
+				status += " +%d盾" % ceili(float(ally["shield"]))
+		var nick := str(ally["name"]).replace("\n", " ").replace("\r", " ").left(10)
+		lines.append("%s  ·  %s Lv.%d  ·  %s" % [nick, champion, int(ally["level"]), status])
+	_squad_lbl.text = "\n".join(lines)
+	var c := world.get_coop_scaling()
+	_squad_scaling_lbl.text = "敌方  生命 ×%.2f   伤害 ×%.2f   怪潮 ×%.2f" % [
+		float(c["mob_hp_mul"]), float(c["dmg_mul"]), float(c["spawn_rate_mul"])]
 
-	for i in range(SimWorld.MAX_PASSIVE_SLOTS):
-		var lbl: Label = _passive_slot_labels[i]
-		var pnl: PanelContainer = _passive_slot_panels[i]
-		if i >= plist.size():
-			lbl.text = "空被动"
-			lbl.modulate = Color(1, 1, 1, 0.28)
-			pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.05, 0.08, 0.16, 0.7), Color(1, 1, 1, 0.1), 1, 7, 3))
+
+func _update_objective(world: SimWorld, obj: Dictionary) -> void:
+	_tutorial_panel.visible = world.tutorial_mode
+	_obj_panel.visible = not world.tutorial_mode and not obj.is_empty()
+	if world.tutorial_mode:
+		_wave_lbl.text = "星糖训练营  ·  第 %d / 4 阶段" % int(obj["phase"])
+		_tutorial_title.text = _plain(str(obj["title"]))
+		_tutorial_detail.text = _plain(str(obj["detail"]))
+		if _banner_sub.text == _tutorial_detail.text:
+			_banner_panel.hide()
+		_tutorial_progress.value = float(obj["progress"])
+		_tutorial_skip_btn.visible = world.outcome == "playing"
+		return
+	if obj.is_empty():
+		return
+	var kind := str(obj["kind"])
+	if kind != _objective_kind:
+		_objective_kind = kind
+		var color: Color = {"boss": PINK, "pillar_urgent": Color("#ff7594"), "yuumi": SKY, "belveth": LILAC}.get(kind, GOLD)
+		(_obj_panel.get_theme_stylebox("panel") as StyleBoxFlat).border_color = color
+		(_obj_bar.get_theme_stylebox("fill") as StyleBoxFlat).bg_color = color
+		_obj_title.add_theme_color_override("font_color", color)
+		_obj_bar.custom_minimum_size.y = 13 if kind in ["boss", "pillar_urgent"] else 8
+	_obj_title.text = _plain(str(obj["title"]))
+	_obj_detail.text = _plain(str(obj["detail"]))
+	_obj_bar.value = float(obj["progress"])
+	if kind == "boss":
+		_obj_detail.text += "  ·  %d%%" % ceili(_obj_bar.value * 100.0)
+		_show_boss_cue(world)
+	elif kind == "pillar_urgent":
+		# A second large banner here would cover the boss and its telegraphs.
+		_banner_panel.hide()
+
+
+## Mirror the current telegraph, not a timed announcement. The cue then
+## disappears at the instant the danger passes or an interrupt succeeds.
+func _show_boss_cue(world: SimWorld) -> void:
+	for enemy in world.enemies:
+		if not bool(enemy["is_boss"]):
 			continue
-		var ps: Dictionary = plist[i]
-		var pdef: Dictionary = GameCatalog.PASSIVES[str(ps["id"])]
-		lbl.modulate = Color.WHITE
-		lbl.text = "%s\nLv.%d" % [str(pdef["short_name"]), int(ps["level"])]
-		pnl.add_theme_stylebox_override("panel", UiThemeHelper.make_panel_box(Color(0.06, 0.10, 0.20, 0.9), pdef["color"], 1, 7, 3))
+		var cue := ""
+		var tint := GOLD
+		match str(enemy.get("boss_state", "")):
+			"telegraph_clock_slam":
+				cue = "六向震波，躲进扇形空隙"
+			"telegraph_charge", "charging":
+				cue = "直线冲撞，向两侧躲开"
+			"telegraph_sword_wall":
+				cue = "浪墙来袭，找绿色缺口"
+			_:
+				var vulnerable := float(enemy.get("vulnerable_timer", 0.0))
+				if vulnerable > 0.0:
+					cue = "易伤 %.1fs，集中输出！" % vulnerable
+					tint = MINT
+		if not cue.is_empty():
+			_obj_title.text = "%s  ·  %s" % [enemy["name"], cue]
+			_banner_panel.hide()
+		elif int(enemy.get("boss_phase", 1)) == 2:
+			_obj_title.text = "%s  ·  第二阶段" % enemy["name"]
+		_obj_title.add_theme_color_override("font_color", PINK if cue.is_empty() else tint)
+		return
+
+
+func _update_streak(p: Dictionary) -> void:
+	var count := int(p.get("combo_count", 0))
+	var timer := float(p.get("combo_timer", 0.0))
+	_combo_panel.visible = count >= 2 and timer > 0 and not bool(p["dead"])
+	if not _combo_panel.visible:
+		_combo_value = 0
+		return
+	_combo_bar.value = timer / SimWorld.COMBO_WINDOW
+	if count == _combo_value:
+		return
+	_combo_value = count
+	_combo_lbl.text = "%d  连击" % count
+	var to_bonus := 10 - count % 10
+	var reward := "回血 + 减冷却" if (count + to_bonus) % 30 == 0 else "缩短冷却"
+	_combo_hint.text = "再击败 %d 只  ·  %s" % [to_bonus, reward]
+	_combo_lbl.add_theme_color_override("font_color", GOLD if count >= 10 else PAPER)
+	if _combo_bump != null:
+		_combo_bump.kill()
+	_combo_lbl.pivot_offset = _combo_lbl.size * 0.5
+	_combo_lbl.scale = Vector2.ONE * (1.16 if count % 10 == 0 else 1.07)
+	_combo_bump = _combo_lbl.create_tween()
+	_combo_bump.tween_property(_combo_lbl, "scale", Vector2.ONE, 0.14).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+
+
+func _update_vitals(world: SimWorld, p: Dictionary, dt: float) -> void:
+	var resource := ChampionHealthBar.compute_hero_resource(world, p)
+	_hp_widget.update_state(p, {"resource": resource}, dt)
+	var level := int(p["level"])
+	_lv_lbl.text = "Lv.%d" % level
+	_e_cd.value = 1.0 - float(p["skill_e_cd"]) / maxf(0.01, float(p["skill_e_max_cd"])) if level >= 3 else 0.0
+	_r_cd.value = 1.0 - float(p["skill_r_cd"]) / maxf(0.01, float(p["skill_r_max_cd"])) if level >= 6 else 0.0
+	_exp_bar.value = float(p["exp"]) / maxf(1.0, float(p["exp_to_next"]))
+	var manual := str(p["aim_mode"]) == "manual"
+	_aim_btn.text = "手动瞄准  C" if manual else "自动瞄准  C"
+	_aim_btn.modulate = PINK if manual else MINT
+	var cid := str(p["champion_id"])
+	var cdef: Dictionary = GameCatalog.CHAMPIONS[cid]
+	var resource_pct := roundi(float(resource.get("ratio", 0.0)) * 100.0)
+	match cid:
+		"xayah":
+			_resource_lbl.text = "羽毛 %d" % roundi(float(resource.get("ratio", 0.0)) * 8.0)
+		"yasuo":
+			_resource_lbl.text = "蓄风 %d%%" % resource_pct
+		"riven":
+			_resource_lbl.text = "跳步 %d%%" % resource_pct
+		"jinx":
+			var buff := float(p["passive_buff_timer"])
+			_resource_lbl.text = "加速 %.1fs" % buff if buff > 0.0 else "蓄能 %d/40" % int(p["jinx_kill_accum"])
+		_:
+			_resource_lbl.text = str(cdef["passive_name"])
+	if level < 3:
+		_skill_e_lbl.text = "E   3 级解锁"
+		_skill_e_lbl.modulate = MUTED
+	elif cid == "briar" and float(p["frenzy_timer"]) > 0.0:
+		_skill_e_lbl.text = "E   打断 %.1fs" % float(p["frenzy_timer"])
+		_skill_e_lbl.modulate = PINK
+	elif cid == "yasuo" and int(p["e_charges"]) > 0:
+		_skill_e_lbl.text = "E   穿花步 ×%d" % int(p["e_charges"])
+		_skill_e_lbl.modulate = MINT
+	elif float(p["skill_e_cd"]) > 0.0:
+		_skill_e_lbl.text = "E   %.1fs" % (ceilf(float(p["skill_e_cd"]) * 10) / 10)
+		_skill_e_lbl.modulate = GOLD
+	else:
+		_skill_e_lbl.text = str(cdef["skill_e_name"])
+		_skill_e_lbl.modulate = MINT
+	if level < 6:
+		_skill_r_lbl.text = "R   6 级解锁"
+		_skill_r_lbl.modulate = MUTED
+	elif float(p["skill_r_cd"]) > 0.0:
+		_skill_r_lbl.text = "R   %.1fs" % (ceilf(float(p["skill_r_cd"]) * 10) / 10)
+		_skill_r_lbl.modulate = GOLD
+	else:
+		_skill_r_lbl.text = str(cdef["skill_r_name"])
+		_skill_r_lbl.modulate = MINT
+	var stats: Dictionary = p["stats"]
+	_stats_lbl.text = "伤%d%%  急%d  暴%d%%  甲%d  速%.1f" % [
+		roundi(float(stats["damage_mul"]) * 100.0), roundi(float(stats["ability_haste"])),
+		roundi(float(stats["crit_chance"]) * 100.0), roundi(float(stats["armor"])), float(stats["move_speed"])]
+
+
+## Only touch slot styles when the build changes, not every simulation frame.
+## total_damage and cooldown are deliberately absent from the signature.
+func _sync_loadout_slots(p: Dictionary) -> void:
+	var weapons: Array = p["weapons"]
+	var passives: Array = p["passives"]
+	var sig := ""
+	for w in weapons:
+		sig += "%s:%d:%d;" % [w["id"], w["level"], int(w["evolved"])]
+	for ps in passives:
+		sig += "%s:%d;" % [ps["id"], ps["level"]]
+	if sig == _loadout_sig:
+		return
+	_loadout_sig = sig
+	var traits: Array[String] = []
+	for tid in GameCatalog.SYNERGY_TRAITS:
+		var n := int(p["traits"].get(tid, 0))
+		if n >= 2:
+			traits.append("%s ×%d" % [GameCatalog.SYNERGY_TRAITS[tid]["name"], 4 if n >= 4 else 2])
+	_traits_lbl.visible = not traits.is_empty()
+	_traits_lbl.text = "羁绊   " + "  ·  ".join(traits)
+
+	var owned := {}
+	for ps in passives:
+		owned[str(ps["id"])] = true
+	var ready := 0
+	_passive_title.text = "被动   %d / %d" % [passives.size(), SimWorld.MAX_PASSIVE_SLOTS]
+	for i in range(SimWorld.MAX_WEAPON_SLOTS):
+		if i >= weapons.size():
+			_set_slot(true, i, "", "", "", MUTED)
+			continue
+		var w: Dictionary = weapons[i]
+		var wid := str(w["id"])
+		var wd: Dictionary = GameCatalog.WEAPONS[wid]
+		var paired := str(wd["paired_passive"])
+		var evolved := bool(w["evolved"])
+		var eligible := not evolved and int(w["level"]) >= 5 and owned.has(paired)
+		var caption := "Lv.%d" % int(w["level"])
+		var hint := "%s  ·  需要%s" % [wd["name"], GameCatalog.PASSIVES[paired]["short_name"]]
+		var color := Color(wd["color"]).lightened(0.27)
+		if evolved:
+			caption = "超武"
+			color = GOLD
+			hint = str(wd["evolved_name"]) + "\n" + _plain(str(wd["evolved_desc"]))
+		elif eligible:
+			caption = "待进化"
+			color = MINT
+			hint = str(wd["name"]) + "  ·  拾取金卡进化"
+			ready += 1
+		elif owned.has(paired):
+			caption += " 配齐"
+			hint = str(wd["name"]) + "  ·  升到 5 级再拾取金卡"
+		_set_slot(true, i, wid, caption, hint, color, evolved)
+	_weapon_title.text = "武器   %d / %d" % [weapons.size(), SimWorld.MAX_WEAPON_SLOTS]
+	if ready > 0:
+		_weapon_title.text += "    ·    拾取金卡可进化 %d 件" % ready
+	for i in range(SimWorld.MAX_PASSIVE_SLOTS):
+		if i >= passives.size():
+			_set_slot(false, i, "", "", "", MUTED)
+			continue
+		var ps: Dictionary = passives[i]
+		var pid := str(ps["id"])
+		var pd: Dictionary = GameCatalog.PASSIVES[pid]
+		_set_slot(false, i, pid, "Lv.%d" % int(ps["level"]), "%s\n%s" % [pd["name"], _plain(str(pd["desc"]))], Color(pd["color"]).lightened(0.3))
+
+
+func _set_slot(weapon: bool, i: int, id: String, caption: String, hint: String, tint: Color, evolved: bool = false) -> void:
+	var panel: PanelContainer = _weapon_slot_panels[i] if weapon else _passive_slot_panels[i]
+	var icon: CardIconView = _weapon_icons[i] if weapon else _passive_icons[i]
+	var label: Label = _weapon_slot_labels[i] if weapon else _passive_slot_labels[i]
+	var filled := not id.is_empty()
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS if filled else Control.MOUSE_FILTER_IGNORE
+	panel.tooltip_text = hint
+	var style := panel.get_theme_stylebox("panel") as StyleBoxFlat
+	style.border_color = tint if filled else Color(EDGE, 0.5)
+	style.bg_color = INK.lerp(tint, 0.12) if filled else Color(PLUM, 0.52)
+	label.text = caption if filled else "＋"
+	label.add_theme_color_override("font_color", tint if filled else EDGE)
+	icon.visible = filled
+	icon.item_id = id
+	icon.icon_kind = "weapon" if weapon else "passive"
+	icon.is_evolved = evolved
+	icon.is_signature = weapon and not GameCatalog.get_weapon_signature_champion(id).is_empty()
+	icon.accent_color = tint
+	icon.queue_redraw()
 
 
 func _render_modal(modal: Dictionary, world: SimWorld, player: Dictionary) -> void:
-	_modal_overlay.visible = true
-	_modal_overlay.color = Color(0.02, 0.04, 0.10, 0.28) if world.is_coop else Color(0.03, 0.05, 0.12, 0.82)
-	_modal_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE if world.is_coop else Control.MOUSE_FILTER_STOP
-	for child in _modal_box.get_children():
-		child.queue_free()
-
-	if world.tutorial_mode:
-		var tip := Label.new()
-		tip.text = "按 [1/2/3] 选择一项强化。"
-		if str(modal["mode"]) == "level_up":
-			tip.text = "按 [1/2/3] 选卡，按 [F] 刷新，或点卡片右上角的锁扣留到下回。"
-		tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		tip.add_theme_color_override("font_color", Color("#ffe066"))
-		_modal_box.add_child(tip)
-		var tutorial_actions := HBoxContainer.new()
-		tutorial_actions.alignment = BoxContainer.ALIGNMENT_CENTER
-		tutorial_actions.add_child(_make_tutorial_skip_button())
-		var quit := Button.new()
-		quit.text = "退出训练"
-		quit.pressed.connect(func() -> void: return_to_lobby_requested.emit())
-		tutorial_actions.add_child(quit)
-		_modal_box.add_child(tutorial_actions)
-
-	if world.is_coop:
-		var coop_tip := Label.new()
-		coop_tip.text = "⚡ 联机实时战斗中：可边走位边按数字键 [1] [2] [3] 秒选！"
-		coop_tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		coop_tip.add_theme_color_override("font_color", Color("#38f2af"))
-		coop_tip.add_theme_font_size_override("font_size", 13)
-		_modal_box.add_child(coop_tip)
-
-	var title := Label.new()
-	title.text = str(modal["title"])
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 21)
-	_modal_box.add_child(title)
-
-	var subtitle: String = str(modal.get("subtitle", ""))
-	if not subtitle.is_empty():
-		var sub := Label.new()
-		sub.text = subtitle
-		sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		sub.add_theme_color_override("font_color", Color("#9ab0d6"))
-		_modal_box.add_child(sub)
-
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 12)
-	_modal_box.add_child(row)
-
-	var p_locked: Dictionary = player["locked_choice"]
-	var p_credits: int = int(player["credits"])
-	var p_reroll: int = int(player["reroll_cost"])
-	var locked_key: String = SimWorld.get_choice_key(p_locked)
+	var compact := world.is_coop
 	var choices: Array = modal["choices"]
-	var title_font := FontVariation.new()
-	title_font.base_font = get_theme_default_font()
-	title_font.variation_embolden = 0.5
-	for idx in range(choices.size()):
-		var c: Dictionary = choices[idx]
-		var rarity: String = str(c.get("rarity", "common"))
-		var border_col: Color = c["color"]
-		var bg_col := Color(0.09, 0.13, 0.25, 0.96)
-		if rarity == "legendary":
-			border_col = Color("#ff9f1c")
-			bg_col = Color(0.24, 0.14, 0.05, 0.98)
-		elif rarity == "epic":
-			border_col = Color("#c77dff")
-			bg_col = Color(0.16, 0.09, 0.26, 0.97)
-		elif rarity == "rare":
-			border_col = Color("#38bdf8")
+	var mode := str(modal["mode"])
+	var wide: int = [610, 610, 830, 1130, 1250, 1340][clampi(choices.size(), 1, 5)]
+	_prepare(_modal_box, 862 if compact else wide, MINT, compact)
+	_wallet_lbl = null
+	_reroll_btn = null
+	_grace_lbl = null
+	_modal_overlay.color = Color.TRANSPARENT if compact else Color("#150e29", 0.72)
+	_modal_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE if compact else Control.MOUSE_FILTER_STOP
+	var title_row := _row(_modal_box)
+	title_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	title_row.add_child(CardIconView.make_star(25 if compact else 40))
+	var title := _label(title_row, _plain(str(modal["title"])), 16 if compact else 25, PAPER, true)
+	if compact:
+		title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_grace_lbl = _label(title_row, "", 13, GOLD, true)
+	else:
+		var hint := _plain(str(modal.get("subtitle", "")))
+		if hint.is_empty():
+			hint = "按数字键或点击卡片选择" + ("  ·  可锁定 1 张留到下次选卡" if mode == "level_up" else "")
+		_label(_modal_box, hint, 15, MUTED).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
-		var is_locked: bool = not locked_key.is_empty() and locked_key == SimWorld.get_choice_key(c)
+	var row := _row(_modal_box, 6 if compact else 13)
+	var locked_key := SimWorld.get_choice_key(player["locked_choice"])
+	for i in range(choices.size()):
+		var choice: Dictionary = choices[i]
+		var locked: bool = not locked_key.is_empty() and locked_key == SimWorld.get_choice_key(choice)
+		_build_choice(row, choice, player, i, mode == "level_up", locked, compact, choices.size() > 3)
 
-		var card := PanelContainer.new()
-		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		card.add_theme_stylebox_override(
-			"panel",
-			UiThemeHelper.make_panel_box(bg_col, Color("#ffe066") if is_locked else border_col, 3 if (rarity == "legendary" or is_locked) else 2, 12, 14)
-		)
-		var cv := VBoxContainer.new()
-		cv.add_theme_constant_override("separation", 7)
-		card.add_child(cv)
-
-		var top_bar := HBoxContainer.new()
-		var badge_lbl := Label.new()
-		badge_lbl.text = "[%d] %s" % [idx + 1, str(c.get("badge", ""))]
-		badge_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		badge_lbl.add_theme_color_override("font_color", border_col)
-		badge_lbl.add_theme_font_size_override("font_size", 12)
-		top_bar.add_child(badge_lbl)
-
-		if str(modal["mode"]) == "level_up":
-			var lock_btn := Button.new()
-			lock_btn.text = "🔒 已锁" if is_locked else "🔓 锁卡"
-			var cap_lock_idx: int = idx
-			lock_btn.pressed.connect(func() -> void: modal_lock_toggled.emit(cap_lock_idx))
-			top_bar.add_child(lock_btn)
-		cv.add_child(top_bar)
-
-		var header_row := HBoxContainer.new()
-		header_row.custom_minimum_size.y = 60.0
-		header_row.add_theme_constant_override("separation", 10)
-		cv.add_child(header_row)
-
-		var emblem: Control = CardIconView.make_choice_emblem(c, player, 56.0)
-		emblem.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
-		header_row.add_child(emblem)
-
-		var title_col := VBoxContainer.new()
-		title_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		title_col.alignment = BoxContainer.ALIGNMENT_CENTER
-		title_col.add_theme_constant_override("separation", 3)
-		header_row.add_child(title_col)
-
-		var name_line := HBoxContainer.new()
-		name_line.add_theme_constant_override("separation", 8)
-		title_col.add_child(name_line)
-
-		var ctitle := Label.new()
-		ctitle.text = str(c["title"])
-		ctitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		ctitle.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		ctitle.size_flags_stretch_ratio = 1.5
-		ctitle.add_theme_font_override("font", title_font)
-		ctitle.add_theme_font_size_override("font_size", 19)
-		ctitle.add_theme_color_override("font_color", Color("#eef4ff"))
-		name_line.add_child(ctitle)
-
-		var csub := Label.new()
-		csub.text = str(c["subtitle"])
-		csub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		csub.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		csub.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		csub.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		csub.add_theme_color_override("font_color", border_col)
-		csub.add_theme_font_size_override("font_size", 12)
-		name_line.add_child(csub)
-
-		var sig_cid: String = GameCatalog.get_weapon_signature_champion(str(c.get("weapon_id", "")))
-		if not sig_cid.is_empty():
-			var signature_name: String = str(GameCatalog.CHAMPIONS[sig_cid]["name"])
-			var sig_pill := PanelContainer.new()
-			sig_pill.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-			sig_pill.add_theme_stylebox_override(
-				"panel",
-				UiThemeHelper.make_panel_box(Color(0.26, 0.18, 0.04, 0.95), Color("#ffc845"), 1, 5, 4)
-			)
-			var sig_lbl := Label.new()
-			sig_lbl.text = "👑 %s · 本命专武" % signature_name if sig_cid == str(player.get("champion_id", "")) else "👑 %s专武" % signature_name
-			sig_lbl.add_theme_font_size_override("font_size", 11)
-			sig_lbl.add_theme_color_override("font_color", Color("#ffe066"))
-			sig_pill.add_child(sig_lbl)
-			title_col.add_child(sig_pill)
-
-		var gain_text: String = str(c.get("gain_text", ""))
-		if not gain_text.is_empty():
-			var gain_panel := PanelContainer.new()
-			gain_panel.add_theme_stylebox_override(
-				"panel",
-				UiThemeHelper.make_panel_box(Color(0.04, 0.08, 0.16, 0.78), Color.TRANSPARENT, 0, 6, 8)
-			)
-			var gain_lbl := Label.new()
-			gain_lbl.text = gain_text
-			gain_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			gain_lbl.add_theme_font_size_override("font_size", 14)
-			gain_lbl.add_theme_color_override("font_color", Color("#ffe066") if rarity == "legendary" or rarity == "epic" else Color("#38f2af"))
-			gain_panel.add_child(gain_lbl)
-			cv.add_child(gain_panel)
-
-		var detail := VBoxContainer.new()
-		detail.size_flags_vertical = Control.SIZE_EXPAND_FILL
-		cv.add_child(detail)
-		var description: String = str(c.get("desc", ""))
-		if not description.is_empty():
-			var cdesc := Label.new()
-			cdesc.text = description
-			cdesc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			cdesc.add_theme_font_size_override("font_size", 12)
-			cdesc.add_theme_color_override("font_color", Color("#b8caec"))
-			detail.add_child(cdesc)
-
-		var synergy: String = str(c.get("synergy", ""))
-		if not synergy.is_empty():
-			var syn := Label.new()
-			syn.text = synergy
-			syn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			syn.add_theme_color_override("font_color", Color("#38f2af") if synergy.begins_with("✅") or synergy.begins_with("⚡") else Color("#fcd34d"))
-			syn.add_theme_font_size_override("font_size", 12)
-			detail.add_child(syn)
-
-		var pick_btn := Button.new()
-		pick_btn.text = "选择此项 [%d]" % (idx + 1)
-		var captured_idx: int = idx
-		pick_btn.pressed.connect(func() -> void: modal_choice_selected.emit(captured_idx))
-		cv.add_child(pick_btn)
-
-		row.add_child(card)
-
-	var mode: String = str(modal["mode"])
-	if mode == "level_up" or mode == "yuumi_augment":
-		var footer := HBoxContainer.new()
+	if mode in ["level_up", "yuumi_augment"]:
+		var footer := _row(_modal_box, 14)
 		footer.alignment = BoxContainer.ALIGNMENT_CENTER
-		footer.add_theme_constant_override("separation", 16)
+		_wallet_lbl = _label(footer, "", 13 if compact else 15, GOLD, true)
+		_reroll_btn = _button(footer, "", func() -> void: modal_reroll_requested.emit(), Color.TRANSPARENT, 29 if compact else 39)
+		_reroll_btn.tooltip_text = "本次选卡每刷新一次，费用增加 8 搜卡币。"
+		if not compact:
+			_label(footer, "每 50 币每 30 秒生息 10 币", 13, MUTED)
+	if world.tutorial_mode:
+		var actions := _row(_modal_box)
+		actions.alignment = BoxContainer.ALIGNMENT_CENTER
+		_make_tutorial_skip_button(actions)
+		_button(actions, "退出训练", func() -> void: return_to_lobby_requested.emit(), Color.TRANSPARENT, 30)
+	_modal_overlay.show()
 
-		var wallet_hint := Label.new()
-		wallet_hint.text = "⚡ 搜卡币：%d（每满50币每30秒生 +10 利息）" % p_credits
-		wallet_hint.add_theme_color_override("font_color", Color("#ffe066"))
-		footer.add_child(wallet_hint)
 
-		var can_afford: bool = p_credits >= p_reroll
-		var reroll_btn := Button.new()
-		reroll_btn.custom_minimum_size = Vector2(0, 38)
-		reroll_btn.text = "🎲 花 %d 币换一批 [F]" % p_reroll
-		reroll_btn.disabled = not can_afford
-		reroll_btn.pressed.connect(func() -> void: modal_reroll_requested.emit())
-		footer.add_child(reroll_btn)
-		_modal_box.add_child(footer)
+func _build_choice(parent: Control, choice: Dictionary, player: Dictionary, idx: int, lockable: bool, locked: bool, compact: bool, narrow: bool) -> void:
+	var rarity := str(choice.get("rarity", "common"))
+	var tint: Color = RARITY.get(rarity, MINT)
+	var card := _panel(parent, GOLD if locked else tint, 7 if compact else 14, INK.lerp(tint, 0.12), 14 if compact else 20)
+	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	card.custom_minimum_size.y = 0 if compact else 328
+	card.mouse_filter = Control.MOUSE_FILTER_STOP
+	card.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	var content := _column(card, 4 if compact else 10)
+	var top := _row(content, 5)
+	var badge := _plain(str(choice.get("badge", "")))
+	var kind: String = RARITY_NAMES.get(rarity, "普通")
+	if not badge.is_empty() and badge != kind:
+		kind = badge if compact or narrow else "%s  ·  %s" % [kind, badge]
+	var badge_label := _label(top, kind, 12 if compact else 14, tint, true)
+	badge_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if lockable:
+		var lock := _button(top, "已锁定" if locked else "锁卡", func() -> void: modal_lock_toggled.emit(idx), GOLD if locked else Color.TRANSPARENT, 27)
+		lock.tooltip_text = "取消锁定" if locked else "保留到下次选卡，最多锁定 1 张"
+
+	var header := _row(content, 8)
+	var emblem := CardIconView.make_choice_emblem(choice, player, 36 if compact else (52 if narrow else 72))
+	emblem.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	header.add_child(emblem)
+	var titles := _column(header, 2)
+	titles.alignment = BoxContainer.ALIGNMENT_CENTER
+	titles.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var name_label := _label(titles, _plain(str(choice["title"])), 15 if compact else (18 if narrow else 21), PAPER, true)
+	name_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	var subtitle := _plain(str(choice.get("subtitle", "")))
+	if not subtitle.is_empty() and not compact:
+		_paragraph(titles, subtitle, 13, tint)
+	var sig_cid := GameCatalog.get_weapon_signature_champion(str(choice.get("weapon_id", "")))
+	if not sig_cid.is_empty() and not compact:
+		_label(titles, "%s  ·  专武" % GameCatalog.CHAMPIONS[sig_cid]["name"], 12, GOLD, true)
+	var gain := _plain(str(choice.get("gain_text", "")))
+	var desc := _plain(str(choice.get("desc", "")))
+	var synergy := _plain(str(choice.get("synergy", "")))
+	if compact:
+		# A live battle is still visible and controllable. Full detail is one hover away.
+		card.tooltip_text = "\n".join([subtitle, gain, desc, synergy]).strip_edges()
+		var gain_line := _paragraph(content, gain if not gain.is_empty() else desc, 12, tint)
+		gain_line.max_lines_visible = 2
+		gain_line.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		gain_line.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	else:
+		if not gain.is_empty():
+			var gain_panel := _panel(content, Color(tint, 0.3), 9, Color(INK, 0.79), 12)
+			_paragraph(gain_panel, gain, 15, tint)
+		var body := _column(content, 7)
+		body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		if not desc.is_empty():
+			_paragraph(body, desc, 14, PAPER)
+		if not synergy.is_empty():
+			var needs_pair := synergy.contains("需配对")
+			_paragraph(body, synergy, 14, GOLD if needs_pair else MINT)
+	var pick := _button(content, "选择   [%d]" % (idx + 1), func() -> void: modal_choice_selected.emit(idx), tint, 28 if compact else 42)
+	if compact:
+		pick.tooltip_text = card.tooltip_text
+	var style := card.get_theme_stylebox("panel") as StyleBoxFlat
+	card.mouse_entered.connect(func() -> void: style.bg_color = INK.lerp(tint, 0.22))
+	card.mouse_exited.connect(func() -> void: style.bg_color = INK.lerp(tint, 0.12))
+	# Nested lock/pick Buttons consume their own mouse events; the rest of
+	# the surface is also clickable. Require both press and release on a card.
+	card.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+			var held: bool = bool(card.get_meta("held", false))
+			card.set_meta("held", event.pressed)
+			if not event.pressed and held and Rect2(Vector2.ZERO, card.size).has_point(event.position):
+				modal_choice_selected.emit(idx)
+	)
+
+
+func _update_wallet(player: Dictionary) -> void:
+	if _grace_lbl != null:
+		var guard := float(player.get("modal_grace_timer", 0.0))
+		_grace_lbl.text = "实时战斗  ·  减伤剩余 %.1fs" % guard if guard > 0 else "战斗继续中  ·  按数字键速选"
+	if _wallet_lbl == null:
+		return
+	var credits := int(player["credits"])
+	var cost := int(player["reroll_cost"])
+	_wallet_lbl.text = "搜卡币  %d" % credits
+	_reroll_btn.disabled = credits < cost
+	_reroll_btn.text = "还差 %d 币刷新" % (cost - credits) if credits < cost else "刷新  %d 币  [F]" % cost
 
 
 func _render_pause_menu(world: SimWorld, player: Dictionary) -> void:
-	_pause_overlay.visible = true
-	for child in _pause_box.get_children():
-		child.queue_free()
-
-	var title := Label.new()
-	title.text = "📖 流派羁绊与超武配方"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 20)
-	_pause_box.add_child(title)
-
-	var legend_lbl := Label.new()
-	legend_lbl.text = "雷达：🩸红十字=赌命祭坛  🟡金环=40币轮盘"
-	legend_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	legend_lbl.add_theme_color_override("font_color", Color("#9ab0d6"))
-	legend_lbl.add_theme_font_size_override("font_size", 11)
-	_pause_box.add_child(legend_lbl)
-
-	# Show 4 Synergy Trait descriptions
-	var trait_box := VBoxContainer.new()
-	trait_box.add_theme_constant_override("separation", 3)
-	for tid in GameCatalog.SYNERGY_TRAITS.keys():
-		var tdef: Dictionary = GameCatalog.SYNERGY_TRAITS[tid]
-		var cnt: int = int(player["traits"].get(tid, 0))
-		var tl := Label.new()
-		tl.text = "【%s %d/4】 %s  |  %s" % [str(tdef["name"]), cnt, str(tdef["bonus_2"]), str(tdef["bonus_4"])]
-		tl.add_theme_color_override("font_color", tdef["color"] if cnt >= 2 else Color("#9ab0d6"))
-		tl.add_theme_font_size_override("font_size", 11)
-		trait_box.add_child(tl)
-	_pause_box.add_child(trait_box)
-
-	var cid_cur: String = str(player["champion_id"])
-	var cdef_cur: Dictionary = GameCatalog.CHAMPIONS[cid_cur]
-	var deck_hdr := Label.new()
-	deck_hdr.text = "【%s · %s】独立专属武库进化配方（共 7 把）：" % [str(cdef_cur["name"]), str(cdef_cur["combat_style"])]
-	deck_hdr.add_theme_color_override("font_color", Color("#ffe066"))
-	deck_hdr.add_theme_font_size_override("font_size", 13)
-	_pause_box.add_child(deck_hdr)
-
-	var grid := GridContainer.new()
-	grid.columns = 2
-	grid.add_theme_constant_override("h_separation", 18)
-	grid.add_theme_constant_override("v_separation", 4)
-	_pause_box.add_child(grid)
-
-	var owned_p: Dictionary = {}
-	for ps in player["passives"]:
-		owned_p[str(ps["id"])] = true
-
-	var hero_weapons: Array[String] = GameCatalog.get_champion_weapon_pool(cid_cur)
-	for wid in hero_weapons:
-		var wdef: Dictionary = GameCatalog.WEAPONS[wid]
-		var pdef: Dictionary = GameCatalog.PASSIVES[str(wdef["paired_passive"])]
-		var tname: String = str(GameCatalog.SYNERGY_TRAITS[str(wdef["trait"])]["name"])
-		var mark: String = " ✓已配齐" if owned_p.has(str(wdef["paired_passive"])) else ""
-		var is_signature: bool = wid == str(cdef_cur["signature_weapon"])
-		var recipe_row := HBoxContainer.new()
-		recipe_row.add_theme_constant_override("separation", 6)
-		recipe_row.add_child(CardIconView.make_weapon_mini_icon(wid, 24.0))
-
-		var row_lbl := Label.new()
-		row_lbl.text = "[%s·%s] %s + %s%s ➜ ★%s" % [
-			str(wdef["category"]),
-			tname.substr(0, 2),
-			str(wdef["name"]),
-			str(pdef["short_name"]),
-			mark,
-			str(wdef["evolved_name"]),
-		]
-		if is_signature:
-			row_lbl.text = "👑[专武] " + row_lbl.text
-		row_lbl.add_theme_color_override("font_color", Color("#ffe066") if is_signature else Color(wdef["color"]))
-		row_lbl.add_theme_font_size_override("font_size", 12)
-		recipe_row.add_child(row_lbl)
-		grid.add_child(recipe_row)
-
-	var btn_row := HBoxContainer.new()
-	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	btn_row.add_theme_constant_override("separation", 10)
-	_pause_box.add_child(btn_row)
-
-	var resume_btn := Button.new()
-	resume_btn.text = "▶ 关闭配方表 [Space / Esc]" if world.is_coop else "▶ 继续战斗 [Space / Esc]"
-	resume_btn.pressed.connect(func() -> void: pause_toggle_requested.emit())
-	btn_row.add_child(resume_btn)
-
-	if not NetworkManager.is_online() and not world.tutorial_mode:
-		var boost_btn := Button.new()
-		boost_btn.text = "⚡ 调试：+120搜卡币 + 连升3级 + 投权限卡"
-		boost_btn.pressed.connect(func() -> void: debug_boost_requested.emit())
-		btn_row.add_child(boost_btn)
-
+	_prepare(_pause_box, 1190, MINT)
+	_pause_overlay.show()
+	var hero_id := str(player["champion_id"])
+	var hero: Dictionary = GameCatalog.CHAMPIONS[hero_id]
+	var heading := _row(_pause_box, 12)
+	heading.add_child(CardIconView.make_star(40, MINT))
+	_label(heading, "战斗图鉴", 25, PAPER, true).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_label(heading, "联机战斗不会暂停" if world.is_coop else "战斗已暂停", 16, PINK if world.is_coop else MINT, true)
+	var grid := _row(_pause_box, 14)
+	var left := _panel(grid, EDGE, 14, PLUM)
+	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var recipes := _column(left, 7)
+	_label(recipes, "超武配方  ·  武器 5 级 + 对应被动 + 金卡", 17, GOLD, true)
+	var weapons := {}
+	var passives := {}
+	for item in player["weapons"]:
+		weapons[str(item["id"])] = item
+	for item in player["passives"]:
+		passives[str(item["id"])] = true
+	for wid in GameCatalog.get_champion_weapon_pool(hero_id):
+		_recipe_line(recipes, wid, weapons.get(wid, {}), passives)
+	var right := _panel(grid, EDGE, 14, PLUM)
+	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var traits := _column(right, 5)
+	_label(traits, "武器羁绊  ·  同类武器集齐 2 / 4 件激活", 17, GOLD, true)
+	for tid in GameCatalog.SYNERGY_TRAITS:
+		var trait_def: Dictionary = GameCatalog.SYNERGY_TRAITS[tid]
+		var count := int(player["traits"].get(tid, 0))
+		var line := _row(traits, 8)
+		_label(line, "%s  %d/4" % [trait_def["name"], count], 14, MINT if count >= 2 else PAPER, true).custom_minimum_size.x = 100
+		var bonuses := _column(line, 2)
+		bonuses.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_paragraph(bonuses, _plain(str(trait_def["bonus_2"])), 13, MINT if count >= 2 else MUTED)
+		_paragraph(bonuses, _plain(str(trait_def["bonus_4"])), 13, GOLD if count >= 4 else MUTED)
+	_label(traits, "%s  ·  英雄技能" % hero["name"], 17, GOLD, true)
+	for key in ["skill_e", "skill_r"]:
+		_label(traits, _plain(str(hero[key + "_name"])), 14, MINT, true)
+		_paragraph(traits, _plain(str(hero[key + "_desc"])), 13, PAPER)
+	_label(traits, "被动  ·  %s" % hero["passive_name"], 14, MINT, true)
+	_paragraph(traits, _plain(str(hero["passive_desc"])), 13, PAPER)
+	_label(_pause_box, "雷达   绿十字 治疗   ·   红十字 祭坛   ·   金环 轮盘   ·   金菱形 进化卡   ·   蓝点 挑战   ·   紫点 试炼", 14, MUTED).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var buttons := _row(_pause_box, 14)
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	_button(buttons, "关闭图鉴  [Space / Esc]" if world.is_coop else "继续战斗  [Space / Esc]", func() -> void: pause_toggle_requested.emit(), MINT, 42)
+	if OS.get_cmdline_user_args().has("--debug-tools") and not NetworkManager.is_online() and not world.tutorial_mode:
+		_button(buttons, "调试：升级补给", func() -> void: debug_boost_requested.emit())
 		if not world.boss_spawned:
-			var boss_btn := Button.new()
-			boss_btn.text = "🔥 调试：立即召唤终局统帅 Boss"
-			boss_btn.pressed.connect(func() -> void: debug_boss_requested.emit())
-			btn_row.add_child(boss_btn)
-
-	var quit_btn := Button.new()
-	quit_btn.text = "带全队返回房间大厅" if (NetworkManager.is_online() and NetworkManager.is_room_host()) else "结算并返回大厅"
+			_button(buttons, "调试：召唤首领", func() -> void: debug_boss_requested.emit())
+	var back := "结算并返回大厅"
 	if world.tutorial_mode:
-		quit_btn.text = "退出训练并返回大厅"
-	quit_btn.pressed.connect(func() -> void: return_to_lobby_requested.emit())
-	btn_row.add_child(quit_btn)
+		back = "退出训练"
+	elif NetworkManager.is_online():
+		back = "带全队返回房间" if NetworkManager.is_room_host() else "离开房间并结算"
+	_button(buttons, back, func() -> void: return_to_lobby_requested.emit(), Color.TRANSPARENT, 42)
+
+
+func _recipe_line(parent: Control, wid: String, slot: Dictionary, passives: Dictionary) -> void:
+	var w: Dictionary = GameCatalog.WEAPONS[wid]
+	var pid := str(w["paired_passive"])
+	var p: Dictionary = GameCatalog.PASSIVES[pid]
+	var level := int(slot.get("level", 0))
+	var evolved := bool(slot.get("evolved", false))
+	var has_passive := passives.has(pid)
+	var row := _row(parent, 9)
+	row.add_child(CardIconView.make_weapon_mini_icon(wid, 38, evolved))
+	var names := _column(row, 0)
+	names.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var description := _row(names, 5)
+	_label(description, str(w["name"]), 14, GOLD if evolved else (MINT if level else PAPER), true)
+	_label(description, "+", 13, MUTED)
+	_label(description, str(p["short_name"]), 14, MINT if has_passive else MUTED)
+	var trait_name := str(GameCatalog.SYNERGY_TRAITS[str(w["trait"])]["name"])
+	_label(names, "%s  ·  进化为 %s" % [trait_name, w["evolved_name"]], 13, MUTED)
+	var state := "未装备" if level == 0 else "Lv.%d" % level
+	if evolved:
+		state = "已进化"
+	elif level >= 5 and has_passive:
+		state = "拾取金卡"
+	elif level > 0:
+		state += "  配齐" if has_passive else "  缺被动"
+	_label(row, state, 13, GOLD if evolved else (MINT if level > 0 and has_passive else MUTED), true)
 
 
 func _render_result_menu(world: SimWorld, player: Dictionary) -> void:
-	_result_overlay.visible = true
-	for child in _result_box.get_children():
-		child.queue_free()
-
+	var won := world.outcome == "victory"
+	var accent := GOLD if won else PINK
+	_prepare(_result_box, 720 if world.tutorial_mode else 930, accent)
+	_result_overlay.show()
+	var heading := _row(_result_box, 14)
+	heading.alignment = BoxContainer.ALIGNMENT_CENTER
+	heading.add_child(CardIconView.make_star(65, accent, not won))
+	var headline := _column(heading, 1)
+	headline.alignment = BoxContainer.ALIGNMENT_CENTER
 	if world.tutorial_mode:
-		var heading := Label.new()
-		heading.text = "🎓 幻灵新兵训练通关！"
-		heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		heading.add_theme_font_size_override("font_size", 24)
-		heading.add_theme_color_override("font_color", Color("#ffc845"))
-		_result_box.add_child(heading)
-		var reward := Label.new()
-		reward.text = "首通奖励 +%d 局外金币" % world.tutorial_reward_gold if world.tutorial_reward_gold > 0 else "已领取过首通奖励"
-		reward.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		_result_box.add_child(reward)
-		var back := Button.new()
-		back.text = "返回大厅 · 前往局外强化"
-		back.custom_minimum_size.y = 44.0
-		back.pressed.connect(func() -> void: return_to_lobby_requested.emit())
-		_result_box.add_child(back)
+		_label(headline, "星糖训练营毕业啦！" if won else "训练结束", 28, accent, true)
+		if won:
+			var reward := "首次通关  +%d 局外金" % world.tutorial_reward_gold if world.tutorial_reward_gold > 0 else "首通奖励已领取"
+			_label(headline, reward, 16, PAPER)
+		_button(_result_box, "返回大厅  ·  查看永久强化", func() -> void: return_to_lobby_requested.emit(), GOLD, 46)
 		return
 
-	var won: bool = world.outcome == "victory"
-	var title := Label.new()
-	title.text = "🏆 幻灵战队行动大捷！" if won else "💥 防线失守 · 行动结束"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 24)
-	title.add_theme_color_override("font_color", Color("#ffc845") if won else Color("#ff3b6b"))
-	_result_box.add_child(title)
-
-	var summary := Label.new()
-	summary.text = "存活 %.1f 分钟 · 个人歼敌 %d 只 · 个人结算战备金币 🪙 +%d" % [
-		world.elapsed_time / 60.0,
-		int(player["kills"]),
-		world.get_settlement_gold(player),
-	]
-	summary.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_result_box.add_child(summary)
-	var bonus: float = float(world.get_coop_scaling()["gold_bonus_mul"])
+	_label(headline, "守住了！星糖小队大捷" if won else "防线失守，再来一次吧", 28, accent, true)
+	var hero: Dictionary = GameCatalog.CHAMPIONS[str(player["champion_id"])]
+	var map: Dictionary = GameCatalog.MAPS[world.map_id]
+	var difficulty := _plain(str(GameCatalog.DIFFICULTIES[world.difficulty_id]["name"]))
+	_label(headline, "%s Lv.%d  ·  %s %d 阶  ·  %s" % [hero["name"], player["level"], map["name"], world.map_tier, difficulty], 15, MUTED)
+	var stats := _row(_result_box, 10)
+	_result_stat(stats, "战斗时长", _time(world.elapsed_time), PAPER)
+	_result_stat(stats, "击败敌人", str(player["kills"]), MINT)
+	_result_stat(stats, "最高连击", str(player.get("best_combo", 0)), PINK)
+	_result_stat(stats, "局外金币", "+%d" % world.get_settlement_gold(player), GOLD)
+	var note := MetaProgression.get_run_stamp_summary()
+	var bonus := float(world.get_coop_scaling()["gold_bonus_mul"])
 	if bonus > 1.0:
-		var bonus_label := Label.new()
-		bonus_label.text = "联机挑战奖励 +%d%%" % roundi((bonus - 1.0) * 100.0)
-		bonus_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		bonus_label.add_theme_color_override("font_color", Color("#ffd166"))
-		_result_box.add_child(bonus_label)
+		note = "已含联机加成 %d%%     " % roundi((bonus - 1.0) * 100.0) + note
+	if not note.is_empty():
+		_label(_result_box, note, 15, GOLD, true).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
-	var dps_head := Label.new()
-	dps_head.text = "武器伤害贡献榜（DPS 统计）："
-	dps_head.add_theme_color_override("font_color", Color("#4deeea"))
-	_result_box.add_child(dps_head)
+	var report := _column(_panel(_result_box, EDGE, 14, PLUM), 7)
+	var ranking: Array = (player["weapons"] as Array).duplicate()
+	ranking.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["total_damage"]) > int(b["total_damage"]))
+	var total := 0
+	for slot in ranking:
+		total += int(slot["total_damage"])
+	var header := _row(report)
+	_label(header, "武器伤害占比", 17, PAPER, true).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_label(header, "武器总伤害   %d" % total, 14, MUTED)
+	for slot in ranking:
+		var def: Dictionary = GameCatalog.WEAPONS[str(slot["id"])]
+		var evolved := bool(slot["evolved"])
+		var color := GOLD if evolved else Color(def["color"]).lightened(0.26)
+		var contribution := float(slot["total_damage"]) / maxf(1.0, float(total))
+		var line := _row(report, 10)
+		line.add_child(CardIconView.make_weapon_mini_icon(str(slot["id"]), 33, evolved))
+		var title := str(def["evolved_name"] if evolved else def["name"])
+		_label(line, title, 14, color, true).custom_minimum_size.x = 175
+		_meter(line, color, 10).value = contribution
+		var damage := _label(line, "%d" % int(slot["total_damage"]), 15, PAPER, true)
+		damage.custom_minimum_size.x = 110
+		damage.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		var share := _label(line, "%.1f%%" % (100.0 * contribution), 14, MUTED)
+		share.custom_minimum_size.x = 66
+		share.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 
-	var wlist: Array = (player["weapons"] as Array).duplicate()
-	wlist.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["total_damage"]) > int(b["total_damage"]))
-	var top_dmg: int = 1
-	for s in wlist:
-		top_dmg = maxi(top_dmg, int(s["total_damage"]))
+	var actions := _row(_result_box, 12)
+	actions.alignment = BoxContainer.ALIGNMENT_CENTER
+	var back := "返回大厅  ·  永久强化"
+	if NetworkManager.is_online():
+		back = "带全队返回房间 #%s" % NetworkManager.room_code if NetworkManager.is_room_host() else "返回房间 #%s" % NetworkManager.room_code
+	_button(actions, back, func() -> void: return_to_lobby_requested.emit(), MINT if world.is_coop else Color.TRANSPARENT, 45)
+	if not world.is_coop and not NetworkManager.is_online():
+		_button(actions, "再来一局  [Enter]", func() -> void: rematch_requested.emit(), MINT, 45)
+		var next_index := GameCatalog.MAP_ORDER.find(world.map_id) + 1
+		if won and next_index > 0 and next_index < GameCatalog.MAP_ORDER.size():
+			var target: Dictionary = GameCatalog.MAPS[GameCatalog.MAP_ORDER[next_index]]
+			_button(actions, "下一站  ·  %s" % target["name"], func() -> void: next_stage_requested.emit(), GOLD, 45)
 
-	for slot in wlist:
-		var wdef: Dictionary = GameCatalog.WEAPONS[str(slot["id"])]
-		var wname: String = ("★ " + str(wdef["evolved_name"])) if bool(slot["evolved"]) else str(wdef["name"])
-		var dmg_val: int = int(slot["total_damage"])
-		var line := Label.new()
-		line.text = "%s — %d 伤害" % [wname, dmg_val]
-		_result_box.add_child(line)
 
-		var bar := ProgressBar.new()
-		bar.show_percentage = false
-		bar.max_value = 100.0
-		bar.value = (float(dmg_val) / float(top_dmg)) * 100.0
-		bar.custom_minimum_size = Vector2(0, 8)
-		bar.add_theme_stylebox_override("fill", UiThemeHelper.make_panel_box(wdef["color"], Color.TRANSPARENT, 0, 4, 0))
-		_result_box.add_child(bar)
-
-	var back_btn := Button.new()
-	back_btn.custom_minimum_size = Vector2(0, 44)
-	if NetworkManager.is_online() and NetworkManager.is_room_host():
-		back_btn.text = "收下金币 · 带全队返回房间 #%s 备战下一把" % NetworkManager.room_code
-	elif NetworkManager.is_online():
-		back_btn.text = "收下金币 · 返回房间 #%s 大厅" % NetworkManager.room_code
-	else:
-		back_btn.text = "收下金币 · 返回战备大厅升级永久天赋"
-	back_btn.pressed.connect(func() -> void: return_to_lobby_requested.emit())
-	_result_box.add_child(back_btn)
+func _result_stat(parent: Control, title: String, value: String, tint: Color) -> void:
+	var panel := _panel(parent, Color(tint, 0.5), 10, PLUM)
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var stats := _column(panel, 1)
+	_label(stats, title, 14, MUTED).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_label(stats, value, 24, tint, true).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER

@@ -8,7 +8,13 @@ extends Node
 ##   and **Weapon Level Scaling (`tier 1..6`)**: higher-level weapons automatically gain harmonic layers,
 ##   heavier sub-bass punch at Lv.5, and stereo hyper-overtones when Evolved (Lv.6)!
 
-var muted: bool = false
+var muted: bool = false:
+	set(value):
+		muted = value
+		if value:
+			_active_tones.clear()
+		if _player != null:
+			_player.volume_db = -80.0 if value else -6.5
 var _player: AudioStreamPlayer
 var _playback: AudioStreamGeneratorPlayback
 var _sample_rate: float = 32000.0
@@ -18,6 +24,51 @@ var _exp_combo: int = 0
 var _last_exp_ms: int = 0
 var _jinx_toggle: bool = false
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
+
+# Original candy-arcade motif. Set by presentation only; it cannot change lockstep input.
+const _ROOT_NOTES: Array[int] = [48, 53, 45, 55]
+const _HOOK: Array[int] = [72, -1, 76, 79, -1, 76, -1, 74, 72, -1, 74, 76, 79, -1, 76, -1]
+var _music_state: String = "lobby"
+var _music_step: int = 0
+var _music_samples_to_next: int = 0
+
+
+func set_music_state(state: String) -> void:
+	if state == _music_state:
+		return
+	_music_state = state
+	_music_step = 0
+	_music_samples_to_next = 0
+
+
+func _note_hz(note: int) -> float:
+	return 440.0 * pow(2.0, float(note - 69) / 12.0)
+
+
+func _sequence_music() -> void:
+	var boss: bool = _music_state == "boss"
+	var battle: bool = _music_state == "battle"
+	var bpm: float = 152.0 if boss else (126.0 if battle else 96.0)
+	_music_samples_to_next = roundi(_sample_rate * 15.0 / bpm)
+	var beat: int = _music_step % 16
+	var bar: int = int(_music_step / 16) % _ROOT_NOTES.size()
+	var root: int = _ROOT_NOTES[bar]
+	_music_step = (_music_step + 1) % 64
+	# Leave room for combat transients when many projectiles hit on this beat.
+	if _active_tones.size() > 13:
+		return
+	if beat % (4 if not boss else 2) == 0:
+		var bass := _note_hz(root - 12 + (7 if beat == 12 else 0))
+		_voice(bass, bass, 0.20, 0.116 if boss else 0.083, "tri", {"decay_pow": 1.1})
+	if beat % 4 == 0 and (battle or boss):
+		_voice(85.0, 34.0, 0.10, 0.12 if boss else 0.085, "sine", {"decay_pow": 2.4})
+	if beat % 4 == 2 and boss:
+		_voice(0.0, 0.0, 0.035, 0.045, "noise", {"n_hold": 2, "pan": 0.12, "decay_pow": 3.0})
+	var hook_note: int = _HOOK[beat]
+	if hook_note >= 0 and (boss or battle or beat % 4 == 0):
+		var melody := _note_hz(hook_note + (2 if bar == 3 else 0))
+		_voice(melody, melody * 1.004, 0.15 if boss else 0.23, 0.064 if boss else 0.072,
+			"sine" if boss else "tri", {"pan": -0.19, "decay_pow": 2.0})
 
 
 func _ready() -> void:
@@ -44,6 +95,10 @@ func _process(_delta: float) -> void:
 
 	var inv_sr: float = 1.0 / _sample_rate
 	for _f in range(frames_avail):
+		if _music_state != "quiet":
+			if _music_samples_to_next <= 0:
+				_sequence_music()
+			_music_samples_to_next -= 1
 		var left_s: float = 0.0
 		var right_s: float = 0.0
 
@@ -129,6 +184,20 @@ func play_sound(sound_name: String, level: int = 1) -> void:
 	var pan_r: float = _rng.randf_range(-0.22, 0.22)
 
 	match sound_name:
+		"combo":
+			if _throttled("combo", 320):
+				return
+			_voice(155.0, 66.0, 0.10, 0.25, "sine", {"decay_pow": 2.2})
+			for i in range(3):
+				var f: float = [523.25, 659.25, 783.99][i]
+				_voice(f, f * 1.025, 0.18, 0.16, "tri", {"delay": i * 0.042, "pan": (i - 1) * 0.3})
+		"victory":
+			if _throttled("victory", 1200):
+				return
+			_voice(104.65, 65.4, 0.45, 0.24, "sine", {"decay_pow": 2.0})
+			for i in range(6):
+				var f: float = [392.0, 493.88, 587.33, 659.25, 783.99, 987.77][i]
+				_voice(f, f, 0.43, 0.16, "tri", {"delay": i * 0.076, "pan": (-0.2 if i % 2 == 0 else 0.2), "decay_pow": 1.3})
 		# ==================== MELEE WEAPON ARCHETYPES ====================
 		"katana_thrust":
 			if _throttled("katana", 65):

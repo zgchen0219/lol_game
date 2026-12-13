@@ -1,18 +1,19 @@
 class_name SimWorld
 extends RefCounted
-## Pure Simulation Engine (`RefCounted`, v5 Authentic Hardcore LoL Swarm Edition):
-## 1. Authentic 1,000-HP Additive Math (Duration & Projectiles passives, controlled 15x-22x late DPS ceiling)
-## 2. Skill-Expressive Targeting: Auto-Aim ONLY hits closest mob (blocked by Shellbacks & ignores Vases!);
-##    Manual `[C]` Cursor Aim required to snipe Elites/Banelings/Boss Pillars/Yuumi Vases;
-##    Crossbow fires random cones (point-blank hitbox-stacking shotgun!); Riven & Yasuo charge via movement!
-## 3. Temporary `2.5s` Decaying Shields + Briar Two-Stage `[E]` (Uncontrollable Blood Frenzy + Early Scream Cancel!)
-## 4. Anti-Kiting Formations: 360° Shrinking Encirclement Rings, Parallel Stampede Lanes, Predictive Leap-Hoppers
-## 5. Interactive Yuumi Quests (Timed Vase-Smashing & Yarn-Ball Dribbling)
-## 6. MMO Final Boss: `20.5m` Locked Flame Arena + Destructible Abyssal Pillars + Half-Arena Sword Walls + 6-Way Clock Slams!
+## Deterministic battle simulation. All game timers use simulation dt, never wall time.
+## Inputs, combo rewards, spawn rotation and boss patterns are shared by local and co-op play.
+## Manual aim targets the cursor; auto mode prioritizes nearby threats and live pillar objectives.
 
 const WORLD_HALF_SIZE: float = 80.0
 const MAX_WEAPON_SLOTS: int = 5
 const MAX_PASSIVE_SLOTS: int = 6
+const COMBO_WINDOW: float = 2.8
+const INPUT_BUFFER: float = 0.16
+const SWORD_WALL_WARNING: float = 1.65
+const RUSH_DURATION: float = 9.0
+const ENDURANCE_BOSS_TIME: float = 600.0
+const BOSS_PILLAR_HP_RATIO: float = 0.75
+const BOSS_PHASE_TWO_HP_RATIO: float = 0.52
 
 var rng: RandomNumberGenerator = RandomNumberGenerator.new()
 var map_id: String = "warehouse"
@@ -134,6 +135,10 @@ var _spawn_anchor_cursor: int = 0
 var _crate_maintain_timer: float = 3.5
 var _beetle_timer: float = 34.0
 var _stampede_timer: float = 24.0
+var _rush_index: int = 0
+var _rush_timer: float = 0.0
+var _rush_start_kills: int = 0
+var _rush_target: int = 0
 var _airstrike_burst_left: int = 0
 var _airstrike_burst_timer: float = 0.0
 var _elite_milestones: Array[float] = []
@@ -179,23 +184,34 @@ func setup(
 		map_tier = 3
 		difficulty_id = "story"
 
-	var scale_t: float = target_boss_time / 240.0
-	_elite_milestones = [38.0 * scale_t, 84.0 * scale_t, 132.0 * scale_t, 182.0 * scale_t]
-	_yuumi_milestones = [26.0 * scale_t, 96.0 * scale_t, 162.0 * scale_t]
-	_encircle_milestones = [56.0 * scale_t, 124.0 * scale_t, 196.0 * scale_t]
-	_stampede_timer = 26.0 * scale_t
+	# The opening minute keeps its rhythm in 4, 7 and 15 minute runs. Extra time
+	# adds distinct encounters instead of stretching the first upgrade/elite wait.
+	_elite_milestones.clear()
+	_yuumi_milestones.clear()
+	_encircle_milestones.clear()
+	_rush_index = 0
+	_rush_timer = 0.0
+	_stampede_timer = 66.0
+	for beat in range(0, int(target_boss_time), 64):
+		if beat + 38 < target_boss_time - 12.0:
+			_elite_milestones.append(float(beat + 38))
+		if beat + 56 < target_boss_time - 8.0:
+			_encircle_milestones.append(float(beat + 56))
+		if beat + 26 < target_boss_time - 45.0 and (target_boss_time < 480.0 or beat % 128 == 0):
+			_yuumi_milestones.append(float(beat + 26))
 
 	_build_map_layout()
 	if tutorial_mode:
-		var training_roster: Array[Dictionary] = [{"id": "p1", "name": "新兵金克丝", "champion_id": "jinx", "upgrades": saved_upgrades}]
+		var training_roster: Array[Dictionary] = [{"id": "p1", "name": "新兵爆米", "champion_id": "jinx", "upgrades": saved_upgrades}]
 		_init_players(training_roster)
 		tutorial_director = TutorialDirector.new(self)
 		tutorial_director.build_layout()
 		return
 	_init_players(roster)
 
-	for _c in range(3):
-		_spawn_enemy_cluster("swarmling", 3, rng.randf_range(13.0, 18.0))
+	# Two visible opening groups, close enough to engage immediately but not on top of the player.
+	for _c in range(2):
+		_spawn_enemy_cluster("swarmling", 3, rng.randf_range(9.5, 12.5))
 	for _b in range(15):
 		_spawn_random_crate()
 
@@ -204,8 +220,8 @@ func setup(
 	var cdef0: Dictionary = GameCatalog.CHAMPIONS[str(players[0]["champion_id"])]
 	fx_queue.append({
 		"type": "banner",
-		"text": "⚡ 战区空降：【%s】 · %s" % [str(mdef["name"]), str(ddef["name"])],
-		"subtext": "%s · 按 [C]/右键 切鼠标准星集火后排精英、花瓶与 Boss 深渊剑柱！" % str(cdef0["combat_style"]),
+		"text": "%s · %s" % [str(mdef["name"]), str(ddef["name"])],
+		"subtext": "%s · 移动自动攻击，收集星糖升级。每 10 连击缩短技能冷却！" % str(cdef0["combat_style"]),
 		"tone": "info",
 	})
 
@@ -354,13 +370,15 @@ func _init_players(roster: Array[Dictionary]) -> void:
 
 		var p: Dictionary = {
 			"id": str(entry.get("id", "p1")),
-			"name": str(entry.get("name", "幻灵特工")),
+			"name": str(entry.get("name", "星糖队员")),
 			"champion_id": cid,
 			"meta_upgrades": p_upg,
 			"level": 1,
 			"exp": 0.0,
 			"exp_to_next": 42.0,
 			"kills": 0,
+			"combo_count": 0, "best_combo": 0, "combo_timer": 0.0,
+			"e_buffer": 0.0, "r_buffer": 0.0,
 			"session_gold": 0,
 			"credits": 35,
 			"reroll_cost": 15,
@@ -560,14 +578,14 @@ func get_active_objective() -> Dictionary:
 	if pillar_cnt > 0 and pillar_channel_timer > 0.0:
 		return {
 			"kind": "pillar_urgent",
-			"title": "🚨 灭世预警：切 [C] 集火击破 %d 根【深渊剑柱】！" % pillar_cnt,
-			"detail": "倒计时 %.1f 秒 · 读条结束将引爆全屏重创！" % pillar_channel_timer,
+			"title": "墨潮糖柱 · 剩余 %d 根" % pillar_cnt,
+			"detail": ("%.1f 秒 · 破柱解除巨灵护盾，击破后躲开橙圈。" if _uses_extended_boss_phases() else "%.1f 秒 · 靠近自动锁定，击破后躲开橙圈。") % pillar_channel_timer,
 			"progress": clampf(pillar_channel_timer / pillar_channel_max, 0.0, 1.0),
 		}
 
 	for e in enemies:
 		if bool(e["is_boss"]):
-			var suffix: String = " · [P2 深渊飞剑域]" if int(e["boss_phase"]) == 2 else " · [20m 锁场决战]"
+			var suffix: String = " · 浪墙来袭" if int(e["boss_phase"]) == 2 else " · 决战"
 			return {
 				"kind": "boss",
 				"title": str(e["name"]) + suffix,
@@ -582,32 +600,41 @@ func get_active_objective() -> Dictionary:
 			var left_v: int = _count_yuumi_vases()
 			return {
 				"kind": "yuumi",
-				"title": "🐱 悠米挑战：切 [C] 手动瞄准击碎幻灵花瓶！（剩余 %d 只）" % left_v,
-				"detail": "限时 %.1fs · 自动索敌只打怪不打瓶子，快用鼠标指向花瓶！" % t_left,
+				"title": "星糖猫 · 还剩 %d 只花瓶" % left_v,
+				"detail": "%.1f 秒 · 按 C 手动瞄准蓝色花瓶。" % t_left,
 				"progress": clampf(t_left / float(active_yuumi_quest["max_timer"]), 0.0, 1.0),
 			}
 		else:
 			return {
 				"kind": "yuumi",
-				"title": "🐱 悠米挑战：走位把【青色毛线能量球】撞入球门圈！",
-				"detail": "限时 %.1fs · 绕到球后方推动它进入发光球门！" % t_left,
+				"title": "星糖猫 · 推球入门",
+				"detail": "%.1f 秒 · 绕到毛线球后方，推入发光球门。" % t_left,
 				"progress": clampf(t_left / float(active_yuumi_quest["max_timer"]), 0.0, 1.0),
 			}
+
+	if _rush_timer > 0.0:
+		var defeated: int = mini(kill_count - _rush_start_kills, _rush_target)
+		return {
+			"kind": "sugar_rush",
+			"title": "星糖狂潮 · %d / %d" % [defeated, _rush_target],
+			"detail": "%.1f 秒 · 限时清怪，赢全队加速和磁吸。" % _rush_timer,
+			"progress": float(defeated) / float(_rush_target),
+		}
 
 	for z in zones:
 		if z["kind"] == "yuumi_zone":
 			return {
 				"kind": "yuumi",
-				"title": "🐱 悠米任务信标已刷新（见雷达蓝点）",
-				"detail": "踩入信标开启限时技巧小游戏 · 赢取悠米海克斯强化！",
+				"title": "星糖猫邀请函 · 雷达蓝点",
+				"detail": "站进蓝圈，挑战小游戏赢取全队强化。",
 				"progress": float(z["progress"]),
 			}
 
 	if _trial_wave_timer > 0.0:
 		return {
 			"kind": "belveth",
-			"title": "⚡ 卑尔维斯虚空试炼进行中！",
-			"detail": "在跳扑蛙与毒爆虫围攻下存活 %.1f 秒 · 必爆【超武权限卡】！" % _trial_wave_timer,
+			"title": "守点试炼 · 坚持住！",
+			"detail": "再坚持 %.1f 秒 · 奖励一张超武金卡。" % _trial_wave_timer,
 			"progress": clampf(1.0 - _trial_wave_timer / 12.0, 0.0, 1.0),
 		}
 
@@ -615,8 +642,8 @@ func get_active_objective() -> Dictionary:
 		if z["kind"] == "belveth_trial":
 			return {
 				"kind": "belveth",
-				"title": "⚡ 卑尔维斯试炼图腾（雷达紫点）",
-				"detail": "开启高强度生存试炼，突破必掉【超武权限卡】",
+				"title": "守点试炼 · 雷达紫点",
+				"detail": "踩入紫圈，存活 12 秒可得超武金卡。",
 				"progress": float(z["progress"]),
 			}
 
@@ -820,6 +847,13 @@ func recompute_player_stats(player: Dictionary, refill_hp: bool = false) -> void
 				duration_mul += 0.20
 				damage_mul -= 0.10
 
+	# A short launch boost gives every hero time to build a deck. Fade smoothly; no level-up penalty.
+	if not tutorial_mode and not boss_spawned and elapsed_time < 30.0:
+		var launch: float = 1.0 - smoothstep(8.0, 30.0, elapsed_time)
+		damage_mul += 0.35 * launch
+		ability_haste += 35.0 * launch
+		pickup_radius += 5.0 * launch
+
 	max_hp = maxf(300.0, roundf(max_hp))
 	player["max_shield"] = roundf(max_hp * 0.55)
 
@@ -926,6 +960,9 @@ func step(dt: float, inputs: Dictionary) -> void:
 	if tutorial_director != null:
 		tutorial_director.step(dt, inputs)
 
+	# A killing blow wins even when a lingering projectile lands in the same step.
+	if outcome != "playing":
+		return
 	var all_dead: bool = true
 	for p in players:
 		if not bool(p["dead"]):
@@ -937,8 +974,8 @@ func step(dt: float, inputs: Dictionary) -> void:
 			p_end["session_gold"] = int(p_end["session_gold"]) + int(int(p_end["credits"]) / 2)
 		fx_queue.append({
 			"type": "banner",
-			"text": "防线失守 · 幻灵小队全员倒下" if players.size() > 1 else "防线失守 · 幻灵特工倒下",
-			"subtext": "复盘提示：队友倒地时踩进绿色救援圈 3 秒即可拉起；遇深渊剑柱切 [C] 集火！",
+			"text": "星糖小队 · 全员倒下" if players.size() > 1 else "防线失守 · 星糖队员倒下",
+			"subtext": "站进倒地队友的绿圈 3 秒可救援。" if players.size() > 1 else "先躲开红色预警区，再回头拾取星糖。",
 			"tone": "warning",
 		})
 
@@ -975,18 +1012,22 @@ func _update_milestone_events(dt: float) -> void:
 				if hypot_xz(float(e["x"]) - bx, float(e["z"]) - bz) <= 4.5 + float(e["radius"]):
 					_damage_enemy(e, 340.0 * float(anchor["stats"]["damage_mul"]), anchor, {}, true)
 
-	# 1. Authentic 360° Shrinking Encirclement Ring Waves!
+	if not boss_spawned:
+		_update_sugar_rush(dt, cscale)
+
+	# Encirclement wave.
 	while not _encircle_milestones.is_empty() and elapsed_time >= _encircle_milestones[0]:
 		_encircle_milestones.pop_front()
 		if not boss_spawned:
 			_spawn_encirclement_ring()
 
-	# 2. Authentic Parallel Stampede Line-Charges!
+	# Leave space between a telegraphed stampede, a rush and a ring.
 	var prog: float = clampf(elapsed_time / target_boss_time, 0.0, 1.0)
-	if not boss_spawned and prog >= 0.18:
+	if not boss_spawned:
 		_stampede_timer -= dt
-		if _stampede_timer <= 0.0:
-			_stampede_timer = lerpf(27.0, 18.0, prog)
+		var beat: float = fmod(elapsed_time, 64.0)
+		if _stampede_timer <= 0.0 and (beat < 10.0 or (beat > 25.0 and beat < 52.0)) and target_boss_time - elapsed_time > 5.0:
+			_stampede_timer = lerpf(33.0, 23.0, prog)
 			_spawn_stampede_formation()
 
 	while not _elite_milestones.is_empty() and elapsed_time >= _elite_milestones[0]:
@@ -1000,8 +1041,8 @@ func _update_milestone_events(dt: float) -> void:
 				_spawn_enemy_around_players(elite_kind, 16.0)
 			fx_queue.append({
 				"type": "banner",
-				"text": "👑 精英敌人压境！",
-				"subtext": "切 [C] 绕过前排小怪集火精英，夺取【超武进化权限卡】！",
+				"text": "精英来袭 · 夺取超武金卡",
+				"subtext": "按 C 集火精英，击破后靠近金卡可强化武器。",
 				"tone": "warning",
 			})
 
@@ -1033,11 +1074,12 @@ func _update_milestone_events(dt: float) -> void:
 	if not boss_spawned and elapsed_time >= target_boss_time:
 		spawn_final_boss()
 
-	# Original Swarm Rule: Regular map-wide waves STOP at 15:00 when Final Boss locks the arena!
-	if boss_spawned:
+	# Replace the ordinary spawn stream during the front of a rush. Never build up
+	# spawn debt that would explode after the player clears a formation.
+	if boss_spawned or _rush_timer > RUSH_DURATION - 4.0:
 		return
 
-	var spawn_interval: float = lerpf(0.78, 0.26, prog) / float(cscale["spawn_rate_mul"])
+	var spawn_interval: float = lerpf(0.84, 0.30, prog) / float(cscale["spawn_rate_mul"])
 	var max_enemies: int = int(cscale["max_enemies"])
 
 	_spawn_accum += dt
@@ -1069,9 +1111,70 @@ func _update_milestone_events(dt: float) -> void:
 					kind = "spitter"
 					pack_size = 2
 
-			if players.size() > 1:
-				pack_size = mini(pack_size, max_enemies - enemies.size())
+			if elapsed_time < 10.0:
+				pack_size = mini(pack_size, 2)
+			pack_size = mini(pack_size, max_enemies - enemies.size())
 			_spawn_enemy_cluster(kind, pack_size, rng.randf_range(15.0, 20.5))
+
+
+func _update_sugar_rush(dt: float, cscale: Dictionary) -> void:
+	var due: float = 14.0 + 64.0 * float(_rush_index)
+	if elapsed_time >= due and due + RUSH_DURATION < target_boss_time:
+		_rush_index += 1
+		var progress: float = elapsed_time / target_boss_time
+		var groups: int = 2 + (_rush_index - 1) % 3
+		var count: int = roundi((22.0 + progress * 24.0) * float(cscale["spawn_rate_mul"]))
+		count = mini(count, int(cscale["max_enemies"]) - enemies.size())
+		if count < 10 or _trial_wave_timer > 0.0 or not active_yuumi_quest.is_empty():
+			return
+
+		# Compact fans leave escape corridors; explosive cores allow a well-aimed
+		# attack to cascade through the formation. No new RNG for the formation itself.
+		var anchor: Dictionary = _next_spawn_anchor()
+		var origin := Vector2(float(anchor["x"]), float(anchor["z"]))
+		var phase: float = float(_rush_index) * 1.37
+		for i in range(count):
+			var arm: int = i % groups
+			var row: int = int(i / groups)
+			var angle: float = phase + TAU * float(arm) / groups
+			var radial := Vector2.from_angle(angle)
+			var point: Vector2 = origin + radial * (12.5 + 1.5 * int(row / 5)) + radial.orthogonal() * (row % 5 - 2) * 1.4
+			if row == 0:
+				fx_queue.append({"type": "ring_pulse", "x": point.x, "z": point.y, "radius": 3.0, "color": Color("#ffe27e"), "duration": 0.55})
+			var e: Dictionary = _spawn_enemy_at("baneling" if row % 8 == 2 else "swarmling", point.x, point.y)
+			e["hp"] = maxf(20.0, roundf(float(e["hp"]) * 0.42))
+			e["max_hp"] = e["hp"]
+			e["contact_damage"] = roundf(float(e["contact_damage"]) * 0.45)
+		_rush_timer = RUSH_DURATION
+		_rush_start_kills = kill_count
+		_rush_target = ceili(count * 0.76)
+		fx_queue.append({
+			"type": "banner", "text": "星糖狂潮 · %d 路夹击" % groups,
+			"subtext": "9 秒内击破 %d 只！优先点爆怪群中的爆破怪。" % _rush_target, "tone": "evolve",
+		})
+		fx_queue.append({"type": "sfx", "sound": "skill_r"})
+	if _rush_timer <= 0.0:
+		return
+	_rush_timer = maxf(0.0, _rush_timer - dt)
+	if kill_count - _rush_start_kills >= _rush_target:
+		_rush_timer = 0.0
+		reactor_buff_timer = maxf(reactor_buff_timer, 6.0)
+		for pk in pickups:
+			if str(pk["kind"]) == "access_card" or str(pk["magnet_player_id"]) != "":
+				continue
+			var collector: Dictionary = _find_nearest_alive_player(float(pk["x"]), float(pk["z"]))
+			if not collector.is_empty():
+				pk["magnet_player_id"] = str(collector["id"])
+		fx_queue.append({
+			"type": "banner", "text": "狂潮击破 · 星糖全收",
+			"subtext": "全队获得 6 秒急速与范围强化，地面金卡保留。", "tone": "evolve",
+		})
+		fx_queue.append({"type": "sfx", "sound": "evolve"})
+	elif _rush_timer <= 0.0:
+		fx_queue.append({
+			"type": "banner", "text": "狂潮退去 · %d / %d" % [kill_count - _rush_start_kills, _rush_target],
+			"subtext": "下次留好技能，等怪群靠拢再出手。", "tone": "info",
+		})
 
 
 func _spawn_encirclement_ring() -> void:
@@ -1086,8 +1189,8 @@ func _spawn_encirclement_ring() -> void:
 		_spawn_enemy_at(kind, cx + cos(a) * ring_r, cz + sin(a) * ring_r)
 	fx_queue.append({
 		"type": "banner",
-		"text": "⚠ 360° 铁桶包围圈合拢！",
-		"subtext": "切勿原地绕圈！按 [C] 朝单一方向集火撕开缺口，用 [E] 突围！",
+		"text": "糖壳包围圈 · 准备突围",
+		"subtext": "避开硬壳，朝同一方向攻击，撕开一道缺口。",
 		"tone": "warning",
 	})
 	fx_queue.append({"type": "sfx", "sound": "boss_spawn"})
@@ -1120,8 +1223,8 @@ func _spawn_stampede_formation() -> void:
 		})
 	fx_queue.append({
 		"type": "banner",
-		"text": "🐎 原初深海冲锋群横穿战场！",
-		"subtext": "看清地面平行红线跑道，横向走位站在跑道间隙躲避！",
+		"text": "冲锋预警 · 注意红线",
+		"subtext": "横向移动，站在两条跑道之间。",
 		"tone": "warning",
 	})
 
@@ -1141,8 +1244,8 @@ func _spawn_yuumi_zone() -> void:
 	})
 	fx_queue.append({
 		"type": "banner",
-		"text": "🐱 悠米挑战信标已刷新！（见雷达蓝点）",
-		"subtext": "踩圈开启【限时手瞄砸花瓶 / 运球入网】操作挑战，赢海克斯符文！",
+		"text": "星糖猫送来邀请函",
+		"subtext": "去雷达蓝点，完成砸花瓶或推球挑战，赢全队强化。",
 		"tone": "info",
 	})
 
@@ -1176,8 +1279,8 @@ func _start_interactive_yuumi_quest(cx: float, cz: float, owner_pid: String = "p
 			})
 		fx_queue.append({
 			"type": "banner",
-			"text": "🐱 悠米挑战【粉碎古董】：18秒内击碎周围 7 只青蓝花瓶！",
-			"subtext": "关键技巧：按 [C] 切鼠标手动瞄准点射花瓶，达成后全队共享海克斯契约！",
+			"text": "星糖猫 · 18 秒砸碎 7 只花瓶",
+			"subtext": "按 C 切换手动瞄准，鼠标指向蓝色花瓶。",
 			"tone": "info",
 		})
 	else:
@@ -1199,8 +1302,8 @@ func _start_interactive_yuumi_quest(cx: float, cz: float, owner_pid: String = "p
 		}
 		fx_queue.append({
 			"type": "banner",
-			"text": "🐱 悠米挑战【空心入网】：22秒内将青色毛线球撞入发光球门！",
-			"subtext": "绕到毛线球背后触碰踢球入网，达成后全队共享海克斯契约！",
+			"text": "星糖猫 · 22 秒推球入门",
+			"subtext": "绕到毛线球后方，把它推入发光球门。",
 			"tone": "info",
 		})
 	fx_queue.append({"type": "sfx", "sound": "level_up"})
@@ -1235,8 +1338,8 @@ func _update_active_yuumi_quest(dt: float) -> void:
 				_open_yuumi_modal(py)
 			fx_queue.append({
 				"type": "banner",
-				"text": "★ 悠米花瓶挑战完美达成！",
-				"subtext": "全队每位成员均获得悠米海克斯契约三选一！",
+				"text": "花瓶全碎 · 挑战成功！",
+				"subtext": "每位队员可选择一项星糖猫强化。",
 				"tone": "evolve",
 			})
 			return
@@ -1278,8 +1381,8 @@ func _update_active_yuumi_quest(dt: float) -> void:
 				_open_yuumi_modal(py)
 			fx_queue.append({
 				"type": "banner",
-				"text": "⚽ 球进啦！悠米运球挑战完美达成！",
-				"subtext": "全队每位成员均获得悠米海克斯契约三选一！",
+				"text": "球进啦 · 挑战成功！",
+				"subtext": "每位队员可选择一项星糖猫强化。",
 				"tone": "evolve",
 			})
 			return
@@ -1292,8 +1395,8 @@ func _update_active_yuumi_quest(dt: float) -> void:
 			return
 		fx_queue.append({
 			"type": "banner",
-			"text": "❌ 悠米限时挑战超时失败！",
-			"subtext": "痛失本次海克斯强化（下次记得切 [C] 手动瞄准或提前规划路线）",
+			"text": "时间到 · 下次再来",
+			"subtext": "靠近蓝色信标时，记得留出周围的走位空间。",
 			"tone": "warning",
 		})
 
@@ -1313,8 +1416,8 @@ func _spawn_belveth_totem() -> void:
 	})
 	fx_queue.append({
 		"type": "banner",
-		"text": "⚡ 卑尔维斯试炼图腾降临！（见雷达紫点）",
-		"subtext": "高风险生存挑战，突破必爆【超武进化权限卡】！",
+		"text": "守点试炼 · 雷达紫点",
+		"subtext": "踩入紫圈后坚持 12 秒，赢取一张超武金卡。",
 		"tone": "warning",
 	})
 
@@ -1330,11 +1433,15 @@ func _complete_belveth_trial() -> void:
 		spawn_pickup("exp_large", ax + cos(a) * 3.6, az + sin(a) * 3.6, 55.0)
 	fx_queue.append({
 		"type": "banner",
-		"text": "★ 卑尔维斯试炼突破成功！",
+		"text": "守点成功 · 获得超武金卡",
 		"subtext": "已爆出【进化权限卡】与大量战术币！",
 		"tone": "evolve",
 	})
 	fx_queue.append({"type": "sfx", "sound": "evolve"})
+
+
+func _uses_extended_boss_phases() -> bool:
+	return boss_arena_active and not tutorial_mode and target_boss_time >= ENDURANCE_BOSS_TIME
 
 
 func spawn_final_boss() -> void:
@@ -1344,31 +1451,44 @@ func spawn_final_boss() -> void:
 	_clear_yuumi_vases()
 	active_yuumi_quest = {}
 
-	# Clear non-elite clutter and lock the 20.5m Gladiator Arena around central combat zone!
-	for i in range(enemies.size() - 1, -1, -1):
-		if not bool(enemies[i]["is_elite"]) or bool(enemies[i].get("is_sanctum_boss", false)) or not str(enemies[i].get("unlock_gate_id", "")).is_empty():
-			enemies.remove_at(i)
+	# The arena is a clean encounter: no orphaned wave attacks, shrine spawns or side
+	# quest prompts can follow the player into it. Keep all player-owned attacks.
+	enemies.clear()
+	_trial_wave_timer = 0.0
+	_rush_timer = 0.0
+	for i in range(projectiles.size() - 1, -1, -1):
+		if str(projectiles[i]["owner_id"]) == "enemy":
+			projectiles.remove_at(i)
+	for i in range(zones.size() - 1, -1, -1):
+		if str(zones[i].get("owner_id", "")) in ["", "enemy"]:
+			zones.remove_at(i)
 
 	boss_arena_x = 0.0
 	boss_arena_z = 0.0
 	boss_arena_radius = 20.5
 	boss_arena_active = true
 
-	# Pull players cleanly inside the newly locked arena
+	# Bring downed allies into rescue range, too. A short grace period covers the camera cut.
 	for p in players:
+		var position := Vector2(float(p["x"]), float(p["z"])).limit_length(boss_arena_radius - 4.0)
+		if position.distance_to(Vector2(0.0, -9.0)) < 5.5:
+			position.y = -3.5
+		p["x"] = position.x
+		p["z"] = position.y
 		if not bool(p["dead"]):
-			var dx_p: float = float(p["x"]) - boss_arena_x
-			var dz_p: float = float(p["z"]) - boss_arena_z
-			var dp: float = hypot_xz(dx_p, dz_p)
-			if dp > boss_arena_radius - 3.0 and dp > 0.01:
-				p["x"] = boss_arena_x + (dx_p / dp) * (boss_arena_radius - 3.5)
-				p["z"] = boss_arena_z + (dz_p / dp) * (boss_arena_radius - 3.5)
+			p["invuln_timer"] = maxf(float(p["invuln_timer"]), 1.25)
+			p["hp"] = minf(float(p["stats"]["max_hp"]), float(p["hp"]) + float(p["stats"]["max_hp"]) * 0.20)
 
 	var bdef: Dictionary = GameCatalog.ENEMIES["boss_sovereign"]
 	var ddef: Dictionary = GameCatalog.DIFFICULTIES[difficulty_id]
 	var cscale: Dictionary = get_coop_scaling()
 	var p_scale: float = float(cscale["boss_hp_mul"])
-	var boss_hp: float = roundf(float(bdef["base_hp"]) * p_scale * float(ddef["hp_mul"]))
+	# A late deck hits much harder. Keep the boost modest because pillars, not a
+	# health sponge, are the primary safeguard against skipping the encounter.
+	var endurance_scale: float = 1.0
+	if _uses_extended_boss_phases():
+		endurance_scale = lerpf(1.20, 1.40, clampf((target_boss_time - ENDURANCE_BOSS_TIME) / 300.0, 0.0, 1.0))
+	var boss_hp: float = roundf(float(bdef["base_hp"]) * p_scale * float(ddef["hp_mul"]) * endurance_scale)
 
 	enemies.append({
 		"id": _alloc_id(),
@@ -1393,8 +1513,8 @@ func spawn_final_boss() -> void:
 
 	fx_queue.append({
 		"type": "banner",
-		"text": "🔒 原初统帅 · 亚托克斯降临！（20m 毁灭毒火封锁战场）",
-		"subtext": "严禁出圈！及时切 [C] 集火拆毁【深渊剑柱】并看清六向裂地波与飞剑墙空隙！",
+		"text": "最终决战 · 墨潮巨灵",
+		"subtext": "留在圆环内，避开红色轨迹。击破糖柱可打断蓄力。",
 		"tone": "boss",
 	})
 	fx_queue.append({"type": "screen_shake", "intensity": 0.75, "duration": 0.6})
@@ -1404,14 +1524,15 @@ func spawn_final_boss() -> void:
 func _spawn_boss_pillars(count: int) -> void:
 	var pdef: Dictionary = GameCatalog.ENEMIES["boss_pillar"]
 	var ddef: Dictionary = GameCatalog.DIFFICULTIES[difficulty_id]
-	var p_hp: float = roundf(float(pdef["base_hp"]) * float(get_coop_scaling()["pillar_hp_mul"]) * float(ddef["hp_mul"]))
+	# Two targets plus the travel between them must fit the same short channel for melee decks.
+	var p_hp: float = roundf(float(pdef["base_hp"]) * 0.45 * float(get_coop_scaling()["pillar_hp_mul"]) * float(ddef["hp_mul"]))
 	pillar_channel_max = 11.5
 	pillar_channel_timer = pillar_channel_max
 
 	for k in range(count):
 		var a: float = (float(k) / float(count)) * TAU + 0.55
-		var px: float = boss_arena_x + cos(a) * 11.5
-		var pz: float = boss_arena_z + sin(a) * 11.5
+		var px: float = boss_arena_x + cos(a) * 9.0
+		var pz: float = boss_arena_z + sin(a) * 9.0
 		enemies.append({
 			"id": _alloc_id(),
 			"kind": "boss_pillar",
@@ -1434,10 +1555,31 @@ func _spawn_boss_pillars(count: int) -> void:
 		})
 	fx_queue.append({
 		"type": "banner",
-		"text": "🚨 亚托克斯立起 %d 根【深渊灭世剑柱】！" % count,
-		"subtext": "11.5秒内切 [C] 集火或贴脸打爆剑柱（注意剑柱破碎瞬间会自爆红圈）！",
+		"text": "墨潮巨灵立起 %d 根糖柱" % count,
+		"subtext": "靠近糖柱自动锁定。击破全部糖柱解除护盾，再躲开橙圈。" if _uses_extended_boss_phases() else "11.5 秒内击破全部糖柱。靠近自动锁定，击破后避开橙圈。",
 		"tone": "boss",
 	})
+
+
+func _try_break_boss_channel(killer: Dictionary) -> void:
+	var boss: Dictionary = {}
+	for enemy in enemies:
+		if str(enemy["kind"]) == "boss_pillar":
+			return
+		if bool(enemy["is_boss"]):
+			boss = enemy
+	pillar_channel_timer = 0.0
+	if boss.is_empty():
+		return
+	boss["stun_timer"] = maxf(float(boss["stun_timer"]), 1.8)
+	boss["vulnerable_timer"] = maxf(float(boss["vulnerable_timer"]), 4.0)
+	fx_queue.append({
+		"type": "banner", "text": "糖柱全破 · 巨灵失衡",
+		"subtext": "4 秒内增伤 18%，趁现在反击！", "tone": "evolve",
+	})
+	fx_queue.append({"type": "ring_pulse", "x": boss["x"], "z": boss["z"], "radius": 5.5, "color": Color("#77f6cc"), "duration": 0.45})
+	fx_queue.append({"type": "screen_shake", "intensity": 0.36, "duration": 0.20})
+	_damage_enemy(boss, float(boss["max_hp"]) * 0.075, killer, {}, true, true)
 
 
 func _update_boss_arena_hazards(dt: float) -> void:
@@ -1485,22 +1627,20 @@ func _update_boss_arena_hazards(dt: float) -> void:
 	elif pillar_channel_timer > 0.0:
 		pillar_channel_timer -= dt
 		if pillar_channel_timer <= 0.0:
-			# PILLAR WIPE PUNISHMENT!
+			pillar_channel_timer = 0.0
+			# Each pillar destroyed prevents half the blast. No boss healing loop.
 			for pil in alive_pillars:
 				var idx_p: int = enemies.find(pil)
 				if idx_p >= 0:
 					enemies.remove_at(idx_p)
-			for b in enemies:
-				if bool(b["is_boss"]):
-					b["hp"] = minf(float(b["max_hp"]), float(b["hp"]) + float(b["max_hp"]) * 0.08)
 			for p in players:
 				if not bool(p["dead"]):
-					var nuke: float = float(p["stats"]["max_hp"]) * 0.48
+					var nuke: float = float(p["stats"]["max_hp"]) * 0.18 * float(alive_pillars.size())
 					_damage_player(p, nuke, true)
 			fx_queue.append({
 				"type": "banner",
-				"text": "💥 深渊剑柱读条完成 · 全屏灭世震爆！",
-				"subtext": "下次务必按 [C] 切手动准星或贴脸第一时间拆掉剑柱！",
+				"text": "墨潮糖柱 · 蓄力爆发",
+				"subtext": "下次靠近糖柱自动锁定，或按 C 手动集火。",
 				"tone": "warning",
 			})
 			fx_queue.append({"type": "screen_shake", "intensity": 0.95, "duration": 0.55})
@@ -1536,6 +1676,10 @@ func _update_players(dt: float, inputs: Dictionary) -> void:
 			continue
 
 		var cid: String = str(p["champion_id"])
+		if int(p["combo_count"]) > 0:
+			p["combo_timer"] = maxf(0.0, float(p["combo_timer"]) - dt)
+			if float(p["combo_timer"]) <= 0.0:
+				p["combo_count"] = 0
 		p["hurt_flash"] = maxf(0.0, float(p["hurt_flash"]) - dt * 4.5)
 		p["invuln_timer"] = maxf(0.0, float(p["invuln_timer"]) - dt)
 		p["jump_pad_cd"] = maxf(0.0, float(p["jump_pad_cd"]) - dt)
@@ -1643,7 +1787,7 @@ func _update_players(dt: float, inputs: Dictionary) -> void:
 							_damage_enemy(e, 145.0 * float(p["stats"]["damage_mul"]), p, {}, true)
 		elif float(p["frenzy_timer"]) > 0.0:
 			# Briar Blood Frenzy: overrides WASD and sprints straight at nearest enemy!
-			var frenzy_tgt: Dictionary = _find_nearest_enemy(float(p["x"]), float(p["z"]), 45.0, false)
+			var frenzy_tgt: Dictionary = _auto_target(float(p["x"]), float(p["z"]), 45.0)
 			var spd_f: float = float(p["stats"]["move_speed"])
 			if not frenzy_tgt.is_empty():
 				var fdx: float = float(frenzy_tgt["x"]) - float(p["x"])
@@ -1692,9 +1836,7 @@ func _update_players(dt: float, inputs: Dictionary) -> void:
 		else:
 			p["anim_time"] = float(p["anim_time"]) + dt * 2.5
 
-		# Authentic Aiming Differentiation:
-		# - Manual (`[C]`): locks onto exact cursor ground coordinate (can snipe backline Elites, Pillars, & Vases!)
-		# - Auto: ONLY snaps to the strictly closest enemy (blocked by front-row Shellbacks, ignores Vases!)
+		# Manual mode never snaps; auto mode keeps nearby pillar objectives playable without a mouse.
 		if float(p["frenzy_timer"]) <= 0.0:
 			if p["aim_mode"] == "manual" and not cmd.is_empty():
 				var ax: float = float(cmd.get("aim_x", float(p["x"])))
@@ -1708,7 +1850,7 @@ func _update_players(dt: float, inputs: Dictionary) -> void:
 					p["facing_x"] = dx / d
 					p["facing_z"] = dz / d
 			else:
-				var nearest: Dictionary = _find_nearest_enemy(float(p["x"]), float(p["z"]), 17.5, false)
+				var nearest: Dictionary = _auto_target(float(p["x"]), float(p["z"]), 17.5)
 				if not nearest.is_empty():
 					var dx: float = float(nearest["x"]) - float(p["x"])
 					var dz: float = float(nearest["z"]) - float(p["z"])
@@ -1723,16 +1865,20 @@ func _update_players(dt: float, inputs: Dictionary) -> void:
 					p["aim_x"] = float(p["x"]) + mx * 6.0
 					p["aim_z"] = float(p["z"]) + mz * 6.0
 
+		# Keep a tap just before cooldown completion instead of dropping it between input frames.
 		var p_lvl: int = int(p["level"])
-		if bool(cmd.get("cast_e", false)) and p_lvl >= 3:
-			if cid == "briar" and float(p["frenzy_timer"]) > 0.0 and float(p["skill_e_cd"]) <= 0.0:
+		p["e_buffer"] = INPUT_BUFFER if p_lvl >= 3 and bool(cmd.get("cast_e", false)) else maxf(0.0, float(p["e_buffer"]) - dt)
+		p["r_buffer"] = INPUT_BUFFER if p_lvl >= 6 and bool(cmd.get("cast_r", false)) else maxf(0.0, float(p["r_buffer"]) - dt)
+		var e_ready: bool = int(p["e_charges"]) > 0 if cid == "yasuo" else float(p["skill_e_cd"]) <= 0.0
+		if float(p["e_buffer"]) > 0.0 and e_ready:
+			p["e_buffer"] = 0.0
+			if cid == "briar" and float(p["frenzy_timer"]) > 0.0:
 				_end_briar_frenzy(p, true)
-			elif cid == "yasuo" and int(p["e_charges"]) > 0:
-				_cast_skill_e(p, mx, mz)
-			elif cid != "yasuo" and float(p["skill_e_cd"]) <= 0.0:
+			else:
 				_cast_skill_e(p, mx, mz)
 
-		if bool(cmd.get("cast_r", false)) and p_lvl >= 6 and float(p["skill_r_cd"]) <= 0.0:
+		if float(p["r_buffer"]) > 0.0 and float(p["skill_r_cd"]) <= 0.0:
+			p["r_buffer"] = 0.0
 			_cast_skill_r(p)
 
 
@@ -1849,7 +1995,7 @@ func _cast_skill_e(p: Dictionary, mx: float, mz: float) -> void:
 		fx_queue.append({
 			"type": "damage_text",
 			"x": float(p["x"]), "y": 1.9, "z": float(p["z"]), "amount": 0,
-			"is_crit": false, "is_heal": false, "is_hurt": true, "label": "血莽失控!(再按E打断)",
+			"is_crit": false, "is_heal": false, "is_hurt": true, "label": "草莓突袭 · 再按 E 停下",
 		})
 		fx_queue.append({"type": "sfx", "sound": "skill_e"})
 		return
@@ -1869,6 +2015,7 @@ func _cast_skill_e(p: Dictionary, mx: float, mz: float) -> void:
 
 	match cid:
 		"jinx":
+			_grant_shield(p, float(p["stats"]["max_hp"]) * 0.15)
 			var group_id: int = _alloc_id()
 			for i in [-1, 0, 1]:
 				var a: float = base_a + float(i) * 0.36
@@ -1897,7 +2044,7 @@ func _cast_skill_e(p: Dictionary, mx: float, mz: float) -> void:
 			p["dash_dir_z"] = dz
 			p["dash_timer"] = 0.21
 			p["dash_hit_any"] = false
-			p["invuln_timer"] = 0.22
+			p["invuln_timer"] = maxf(float(p["invuln_timer"]), 0.22)
 			p["flow"] = minf(100.0, float(p["flow"]) + 45.0)
 			fx_queue.append({
 				"type": "yasuo_dash_streak",
@@ -1924,6 +2071,7 @@ func _cast_skill_e(p: Dictionary, mx: float, mz: float) -> void:
 					recalled += 1
 			fx_queue.append({"type": "sfx", "sound": "feather_recall", "level": 5})
 			if recalled > 0:
+				_grant_shield(p, float(p["stats"]["max_hp"]) * 0.15)
 				fx_queue.append({"type": "screen_shake", "intensity": 0.32, "duration": 0.2})
 
 		"riven":
@@ -1933,7 +2081,7 @@ func _cast_skill_e(p: Dictionary, mx: float, mz: float) -> void:
 			p["dash_dir_x"] = dx
 			p["dash_dir_z"] = dz
 			p["dash_timer"] = 0.20
-			p["invuln_timer"] = 0.22
+			p["invuln_timer"] = maxf(float(p["invuln_timer"]), 0.22)
 			_grant_shield(p, float(p["stats"]["max_hp"]) * 0.22, 2.5)
 			var ix: float = px + dx * 2.2
 			var iz: float = pz + dz * 2.2
@@ -2297,7 +2445,7 @@ func _fire_weapon(p: Dictionary, slot: Dictionary) -> void:
 					"owner_id": pid_str,
 					"weapon_id": wid,
 					"style": "feather_shot",
-					"x": px + cos(a) * 0.6, "y": 0.75, "z": pz + sin(a) * 0.6,
+					"x": px + cos(a) * 0.25, "y": 0.75, "z": pz + sin(a) * 0.25,
 					"vx": cos(a) * 22.0, "vz": sin(a) * 22.0,
 					"radius": 0.36,
 					"damage": base_dmg * (crit_mul if is_c else 1.0),
@@ -2362,12 +2510,13 @@ func _fire_weapon(p: Dictionary, slot: Dictionary) -> void:
 					"owner_id": pid_str,
 					"weapon_id": wid,
 					"style": "jinx_tracer",
-					"x": px + cos(a) * 0.8, "y": 0.78, "z": pz + sin(a) * 0.8,
+					# Include point-blank targets on the first physics step. Muzzle FX remains at the barrel.
+					"x": px + cos(a) * 0.25, "y": 0.78, "z": pz + sin(a) * 0.25,
 					"vx": cos(a) * 25.0, "vz": sin(a) * 25.0,
 					"radius": 0.42 if evolved else 0.28,
 					"damage": base_dmg * (crit_mul if is_c else 1.0),
 					"is_crit": is_c,
-					"pierce": (2 if evolved else 1) + (bonus_pierce if is_c else 0),
+					"pierce": (3 if evolved else 2) + (bonus_pierce if is_c else 0),
 					"hit_ids": {},
 					"ttl": 0.88, "max_ttl": 0.88,
 					"evolved": evolved,
@@ -2451,9 +2600,7 @@ func _fire_weapon(p: Dictionary, slot: Dictionary) -> void:
 			fx_queue.append({"type": "sfx", "sound": "crossbow_twang", "level": vfx_lv})
 
 		"uwu_blaster":
-			# Authentic UwU Blaster: STRICTLY locks onto nearest target (`elite_only = false`)!
-			# Must stand close to Elite/Pillar/Boss so it becomes your closest target!
-			var tgt: Dictionary = _find_nearest_enemy(px, pz, 16.5, false)
+			var tgt: Dictionary = _auto_target(px, pz, 16.5)
 			if tgt.is_empty():
 				return
 			var ta: float = atan2(float(tgt["z"]) - pz, float(tgt["x"]) - px)
@@ -3155,8 +3302,6 @@ func _update_projectiles(dt: float) -> void:
 				if hypot_xz(float(p["x"]) - float(proj["x"]), float(p["z"]) - float(proj["z"])) <= float(p["radius"]) + float(proj["radius"]):
 					p_hits[p["id"]] = true
 					_damage_player(p, float(proj["damage"]))
-					if style == "boss_sword":
-						p["hurt_flash"] = 1.0
 					hit_p = true
 					if not pierce_p:
 						break
@@ -3718,7 +3863,7 @@ func _update_zones(dt: float) -> void:
 						_trial_wave_timer = 12.0
 						fx_queue.append({
 							"type": "banner",
-							"text": "⚡ 虚空试炼开启 · 存活 12 秒！",
+							"text": "守点试炼 · 存活 12 秒",
 							"subtext": "小心预判跳扑蛙红圈与剧毒自爆虫！",
 							"tone": "warning",
 						})
@@ -3801,7 +3946,7 @@ func _trigger_cursed_shrine(z: Dictionary, p: Dictionary) -> void:
 	fx_queue.append({
 		"type": "banner",
 		"text": ("🩸 诅咒祭坛契约生效（【%s】献祭鲜血）！" % str(p["name"])) if players.size() > 1 else "🩸 诅咒祭坛契约生效！",
-		"subtext": "选择一项悠米强化。" if tutorial_mode else "全队共享获得海克斯强化！击败双督军可再夺 2 张超武卡！",
+		"subtext": "选择一项星糖猫强化。" if tutorial_mode else "全队获得星糖猫强化，击破双精英再得两张金卡。",
 		"tone": "boss",
 	})
 
@@ -3903,12 +4048,19 @@ func _update_enemies(dt: float) -> void:
 			e["y"] = ey
 			e["vy"] = evy
 
-		if float(e["freeze_timer"]) > 0.0:
-			e["freeze_timer"] = float(e["freeze_timer"]) - dt
-			continue
-		if float(e["stun_timer"]) > 0.0 or (ey > 0.2 and ekind != "abyss_hopper"):
+		# Never let CC silently delay a charge beyond its ground warning. A stunned
+		# charger cancels instead of resuming a surprise dash when the warning is gone.
+		var controlled: bool = float(e["freeze_timer"]) > 0.0 or float(e["stun_timer"]) > 0.0 or (ey > 0.2 and ekind != "abyss_hopper")
+		if controlled:
+			e["freeze_timer"] = maxf(0.0, float(e["freeze_timer"]) - dt)
 			e["stun_timer"] = maxf(0.0, float(e["stun_timer"]) - dt)
-			continue
+			# Endurance boss control slows its pursuit and suppresses contact hits;
+			# it cannot indefinitely postpone a mandatory phase or its own warning.
+			if not (bool(e["is_boss"]) and _uses_extended_boss_phases()):
+				if str(e["boss_state"]) in ["telegraph_charge", "charging", "dozer_windup", "dozer_charge"]:
+					e["boss_state"] = "chase"
+					e["boss_state_timer"] = 1.0
+				continue
 
 		var target: Dictionary = _find_nearest_alive_player(float(e["x"]), float(e["z"]))
 		if target.is_empty():
@@ -3926,6 +4078,8 @@ func _update_enemies(dt: float) -> void:
 			continue
 
 		var slow_mul: float = 1.25 if tethered.has(e["id"]) else 1.0
+		if controlled:
+			slow_mul *= 0.42
 		if int(target["traits"].get("blood_brawler", 0)) >= 4 and dist <= 4.5:
 			slow_mul *= 0.80
 
@@ -4065,12 +4219,18 @@ func _update_enemies(dt: float) -> void:
 				e["x"] = boss_arena_x + ((float(e["x"]) - boss_arena_x) / bd) * (boss_arena_radius - 2.2)
 				e["z"] = boss_arena_z + ((float(e["z"]) - boss_arena_z) / bd) * (boss_arena_radius - 2.2)
 
-		if float(e["contact_damage"]) > 0.0 and ey < 0.85 and int(e.get("stolen_credits", 0)) == 0 and str(e["boss_state"]) != "blink_windup":
+		# Marked windups are safe until impact. This matters for melee heroes in the center.
+		var winding_up: bool = str(e["boss_state"]) in ["blink_windup", "elite_windup", "telegraph_charge", "telegraph_clock_slam", "telegraph_sword_wall", "pillar_channel"]
+		if float(e["contact_damage"]) > 0.0 and ey < 0.85 and int(e.get("stolen_credits", 0)) == 0 and not winding_up and not controlled:
 			for p in players:
 				if bool(p["dead"]) or float(p["invuln_timer"]) > 0.0 or float(p["y"]) > 0.90:
 					continue
 				if hypot_xz(float(p["x"]) - float(e["x"]), float(p["z"]) - float(e["z"])) <= float(p["radius"]) + float(e["radius"]) * 0.88:
-					_damage_player(p, float(e["contact_damage"]))
+					var glancing: bool = bool(e["is_elite"]) and str(e["boss_state"]) != "charging"
+					_damage_player(p, float(e["contact_damage"]) * (0.62 if glancing else 1.0))
+					# A reactive ice nova can remove this enemy and earlier array elements.
+					if float(e["hp"]) <= 0.0:
+						break
 					if ekind == "cargo_bulldozer" and str(e["boss_state"]) == "dozer_charge":
 						p["x"] = float(p["x"]) + float(e["boss_target_x"]) * 1.4
 						p["z"] = float(p["z"]) + float(e["boss_target_z"]) * 1.4
@@ -4078,41 +4238,53 @@ func _update_enemies(dt: float) -> void:
 					if ekind == "baneling":
 						fx_queue.append({"type": "ring_pulse", "x": float(e["x"]), "z": float(e["z"]), "radius": 3.4, "color": _map_enemy_accent(ekind, Color("#80ff72")), "duration": 0.3})
 						fx_queue.append({"type": "sfx", "sound": "explosion"})
-						enemies.remove_at(i)
+						enemies.erase(e)
 						break
-					p["invuln_timer"] = 0.32
 
 
 func _update_boss_ai(boss: Dictionary, target: Dictionary, dt: float, speed_mul: float) -> void:
 	boss["frost_slow"] = maxf(0.0, float(boss.get("frost_slow", 0.0)) - dt)
-	# Phase 1 Pillar Check at 75% HP!
-	if not _p1_pillars_spawned and float(boss["hp"]) <= float(boss["max_hp"]) * 0.75 and float(boss["hp"]) > float(boss["max_hp"]) * 0.54:
-		_p1_pillars_spawned = true
-		_spawn_boss_pillars(2)
-
-	# Phase 2 Transition at 52% HP: Immediate Pillars + Half-Arena Flying Sword Walls!
-	if int(boss["boss_phase"]) == 1 and float(boss["hp"]) <= float(boss["max_hp"]) * 0.52:
+	# Commit to one pattern at a time. Pillars get a dedicated interrupt window;
+	# overlapping a mandatory sprint with an arena-wide wall is not a fair dodge.
+	if pillar_channel_timer > 0.0:
+		boss["boss_state"] = "pillar_channel"
+		boss["vx"] = 0.0
+		boss["vz"] = 0.0
+		return
+	if str(boss["boss_state"]) == "pillar_channel":
+		boss["boss_state"] = "chase"
+		boss["boss_state_timer"] = 1.25
+	var hp: float = float(boss["hp"])
+	var max_hp: float = float(boss["max_hp"])
+	var ready: bool = str(boss["boss_state"]) == "chase"
+	var pillars_seen: bool = _p1_pillars_spawned or not _uses_extended_boss_phases()
+	if ready and int(boss["boss_phase"]) == 1 and hp <= max_hp * BOSS_PHASE_TWO_HP_RATIO and pillars_seen:
 		boss["boss_phase"] = 2
 		boss["speed"] = float(boss["speed"]) * 1.18
 		boss["boss_state"] = "telegraph_sword_wall"
-		boss["boss_state_timer"] = 1.35
-		_p2_pillar_cooldown = 22.0
-		if pillar_channel_timer <= 0.0:
-			_spawn_boss_pillars(2)
+		boss["boss_state_timer"] = SWORD_WALL_WARNING + 0.2
+		_p2_pillar_cooldown = 8.0
 		fx_queue.append({
 			"type": "banner",
-			"text": "🔥 亚托克斯进入【二阶段：半场飞剑洗地 & 六向裂地】！",
-			"subtext": "看清飞剑墙安全侧提前穿场，优先转火拆毁深渊剑柱！",
+			"text": "墨潮巨灵 · 第二阶段",
+			"subtext": "沿绿圈穿过空隙，避开粉红色浪墙。",
 			"tone": "boss",
 		})
-		fx_queue.append({"type": "screen_shake", "intensity": 0.80, "duration": 0.55})
+		fx_queue.append({"type": "screen_shake", "intensity": 0.45, "duration": 0.32})
+	elif ready and not _p1_pillars_spawned and int(boss["boss_phase"]) == 1 and hp <= max_hp * BOSS_PILLAR_HP_RATIO:
+		_p1_pillars_spawned = true
+		boss["boss_state"] = "pillar_channel"
+		_spawn_boss_pillars(2)
+		return
 
 	var phase2: bool = int(boss["boss_phase"]) == 2
-	if phase2 and pillar_channel_timer <= 0.0:
+	if phase2:
 		_p2_pillar_cooldown -= dt
-		if _p2_pillar_cooldown <= 0.0:
+		if ready and _p2_pillar_cooldown <= 0.0:
 			_p2_pillar_cooldown = 24.0
+			boss["boss_state"] = "pillar_channel"
 			_spawn_boss_pillars(2)
+			return
 
 	var prev_t: float = float(boss["boss_state_timer"])
 	boss["boss_state_timer"] = prev_t - dt
@@ -4134,7 +4306,7 @@ func _update_boss_ai(boss: Dictionary, target: Dictionary, dt: float, speed_mul:
 				var angle: float = atan2(dz, dx)
 				if phase2 and roll < 0.36:
 					boss["boss_state"] = "telegraph_sword_wall"
-					boss["boss_state_timer"] = 1.30
+					boss["boss_state_timer"] = SWORD_WALL_WARNING + 0.2
 				elif roll < 0.68:
 					# Authentic Q3 6-Way Clock-Face Cascading Shockwaves (2,4,6,8,10,12 o'clock)!
 					var tele: float = 0.95 if phase2 else 1.12
@@ -4192,16 +4364,24 @@ func _update_boss_ai(boss: Dictionary, target: Dictionary, dt: float, speed_mul:
 				boss["boss_state_timer"] = 1.35 if phase2 else 1.85
 
 		"telegraph_sword_wall":
-			# Authentic Phase 2 Half-Arena Sweeping Flying Swords: leaves ONE outer side of the 20.5m ring safe!
-			if prev_t > 1.15 and cur_t <= 1.15:
+			if prev_t > SWORD_WALL_WARNING and cur_t <= SWORD_WALL_WARNING:
 				var sweep_horiz: bool = rng.randf() < 0.5
 				var sweep_a: float = (0.0 if rng.randf() < 0.5 else PI) if sweep_horiz else (PI * 0.5 if rng.randf() < 0.5 else -PI * 0.5)
 				var safe_sign: float = 1.0 if rng.randf() < 0.5 else -1.0
 				var perp_x: float = -sin(sweep_a)
 				var perp_z: float = cos(sweep_a)
-				# Cover from -16m to +5m along perpendicular axis, leaving +9m..+19m outer crescent SAFE!
+				# The wide safe side and an interior gap are both reachable at base walking speed.
+				# Pick the gap from the shared battle RNG, not the rendering frame rate.
+				var gap: int = rng.randi_range(1, 3)
 				for k in range(6):
 					var off_m: float = (-16.0 + float(k) * 4.2) * safe_sign
+					if k == gap:
+						fx_queue.append({
+							"type": "ring_pulse", "x": boss_arena_x + perp_x * off_m,
+							"z": boss_arena_z + perp_z * off_m, "radius": 2.4,
+							"color": Color("#77f6cc"), "duration": SWORD_WALL_WARNING,
+						})
+						continue
 					zones.append({
 						"id": _alloc_id(),
 						"kind": "sword_wall_lane",
@@ -4210,7 +4390,7 @@ func _update_boss_ai(boss: Dictionary, target: Dictionary, dt: float, speed_mul:
 						"z": boss_arena_z + perp_z * off_m,
 						"radius": 0.0, "angle": sweep_a, "arc": 0.0,
 						"length": 38.0, "width": 3.1,
-						"timer": 1.15, "duration": 1.15, "tick_timer": 0.0,
+						"timer": SWORD_WALL_WARNING, "duration": SWORD_WALL_WARNING, "tick_timer": 0.0,
 						"progress": 0.0,
 						"damage": float(boss["contact_damage"]) * 1.55,
 						"evolved": true, "color": Color("#ff2a55"),
@@ -4221,9 +4401,12 @@ func _update_boss_ai(boss: Dictionary, target: Dictionary, dt: float, speed_mul:
 
 
 func _damage_player(p: Dictionary, raw_dmg: float, bypass_armor: bool = false) -> void:
-	if bool(p["dead"]) or float(p["invuln_timer"]) > 0.0:
+	if outcome != "playing" or bool(p["dead"]) or float(p["invuln_timer"]) > 0.0:
 		return
 
+	# One geometric pattern = one hit. Crossing lines, clustered leaps and sword lanes must
+	# never empty an entire health bar in a single step, even if an ice guard absorbs it.
+	p["invuln_timer"] = 0.54 if difficulty_id == "story" else 0.42
 	if bool(p["ice_armor_ready"]) and not bypass_armor:
 		p["ice_armor_ready"] = false
 		var slot: Dictionary = _find_weapon_slot(p, "iceblast_armor")
@@ -4245,7 +4428,12 @@ func _damage_player(p: Dictionary, raw_dmg: float, bypass_armor: bool = false) -
 
 	var mitigation: float = 1.0 if bypass_armor else (100.0 / (100.0 + maxf(0.0, float(p["stats"]["armor"]))))
 	var coop_grace: float = 0.60 if (is_coop and float(p.get("modal_grace_timer", 0.0)) > 0.0) else 1.0
-	var remaining: float = maxf(10.0, roundf(raw_dmg * mitigation * float(p["stats"]["damage_taken_mul"]) * coop_grace))
+	var incoming: float = raw_dmg * mitigation * float(p["stats"]["damage_taken_mul"]) * coop_grace
+	if not bypass_armor and not tutorial_mode:
+		incoming *= 0.72
+		if not boss_spawned:
+			incoming *= lerpf(0.52, 1.0, smoothstep(4.0, 50.0, elapsed_time))
+	var remaining: float = maxf(10.0, roundf(incoming))
 
 	if float(p["shield"]) > 0.0:
 		var absorbed: float = minf(float(p["shield"]), remaining)
@@ -4255,6 +4443,8 @@ func _damage_player(p: Dictionary, raw_dmg: float, bypass_armor: bool = false) -
 	if remaining > 0.0:
 		p["hp"] = float(p["hp"]) - remaining
 		p["hurt_flash"] = 1.0
+		# A hit briefly tightens the chain window; a fast counterkill saves the streak.
+		p["combo_timer"] = minf(float(p["combo_timer"]), 0.32)
 		fx_queue.append({
 			"type": "damage_text",
 			"x": float(p["x"]), "y": 1.5, "z": float(p["z"]),
@@ -4272,6 +4462,10 @@ func _mark_player_downed(p: Dictionary) -> void:
 		return
 	p["hp"] = 0.0
 	p["dead"] = true
+	p["combo_count"] = 0
+	p["combo_timer"] = 0.0
+	p["e_buffer"] = 0.0
+	p["r_buffer"] = 0.0
 	p["revive_progress"] = 0.0
 	p["frenzy_timer"] = 0.0
 	if players.size() > 1:
@@ -4307,6 +4501,10 @@ func _damage_enemy(
 	if float(e["hp"]) <= 0.0:
 		return
 
+	var endurance_boss: bool = bool(e["is_boss"]) and _uses_extended_boss_phases()
+	if endurance_boss and pillar_channel_timer > 0.0:
+		return
+
 	var ekind: String = str(e["kind"])
 	var armor: float = float(e["armor"]) + (60.0 if float(e.get("enforcer_shield_timer", 0.0)) > 0.0 else 0.0)
 	var eff_armor: float = armor * (1.0 - float(attacker["stats"]["armor_pen"]))
@@ -4338,7 +4536,17 @@ func _damage_enemy(
 		final_dmg = mini(final_dmg, maxi(0, floori(float(e["hp"]) - tutorial_director.boss_damage_floor(e))))
 		if final_dmg == 0:
 			return
-	e["hp"] = float(e["hp"]) - float(final_dmg)
+	if endurance_boss and int(e["boss_phase"]) == 1:
+		# Do not let one big hit skip the first pillars or the phase-two transition.
+		var threshold: float = BOSS_PHASE_TWO_HP_RATIO if _p1_pillars_spawned else BOSS_PILLAR_HP_RATIO
+		var floor_hp: float = float(e["max_hp"]) * threshold
+		var until_phase: float = float(e["hp"]) - floor_hp
+		if until_phase <= 0.0:
+			return
+		final_dmg = mini(final_dmg, ceili(until_phase))
+		e["hp"] = maxf(floor_hp, float(e["hp"]) - float(final_dmg))
+	else:
+		e["hp"] = float(e["hp"]) - float(final_dmg)
 	e["hurt_flash"] = 1.0
 
 	if is_crit and int(attacker["traits"].get("pierce_crit", 0)) >= 4:
@@ -4356,7 +4564,7 @@ func _damage_enemy(
 		wslot["total_damage"] = int(wslot["total_damage"]) + final_dmg
 
 	var vamp: float = float(attacker["stats"]["omnivamp"])
-	if vamp > 0.0 and ekind != "boss_pillar":
+	if vamp > 0.0 and not bool(attacker["dead"]) and ekind != "boss_pillar":
 		var heal_v: float = float(final_dmg) * vamp
 		var new_hp: float = float(attacker["hp"]) + heal_v
 		var max_hp: float = float(attacker["stats"]["max_hp"])
@@ -4365,7 +4573,7 @@ func _damage_enemy(
 		attacker["hp"] = minf(max_hp, new_hp)
 
 	if not from_chain and int(attacker["traits"].get("hyper_plasma", 0)) >= 4 and rng.randf() < 0.22:
-		var splash_t: Dictionary = _find_nearest_enemy(float(e["x"]), float(e["z"]), 6.5, false)
+		var splash_t: Dictionary = _find_nearest_enemy(float(e["x"]), float(e["z"]), 6.5, false, int(e["id"]))
 		if not splash_t.is_empty() and splash_t["id"] != e["id"]:
 			fx_queue.append({
 				"type": "chain_lightning",
@@ -4391,6 +4599,47 @@ func _damage_enemy(
 		_handle_enemy_death(e, attacker, from_chain)
 
 
+func _record_combo(player: Dictionary) -> void:
+	if tutorial_mode or bool(player["dead"]):
+		return
+	var streak: int = int(player["combo_count"]) + 1
+	player["combo_count"] = streak
+	player["combo_timer"] = COMBO_WINDOW
+	player["best_combo"] = maxi(streak, int(player["best_combo"]))
+	if streak % 10 != 0:
+		return
+
+	# A tempo reward, not permanent stat inflation: feed the next cast and every third
+	# milestone cash out a small heal. Never skip the second-cast lockout of a frenzy.
+	if float(player["frenzy_timer"]) <= 0.0:
+		player["skill_e_cd"] = maxf(0.0, float(player["skill_e_cd"]) - 0.45)
+	player["skill_r_cd"] = maxf(0.0, float(player["skill_r_cd"]) - 1.0)
+	var big: bool = streak % 30 == 0
+	var hp_max: float = float(player["stats"]["max_hp"])
+	if big:
+		player["hp"] = minf(hp_max, float(player["hp"]) + 0.09 * hp_max)
+	var px: float = float(player["x"])
+	var pz: float = float(player["z"])
+	var color: Color = Color("#77f6cc") if big else Color("#ffda72")
+	var pid: String = str(player["id"])
+	# Ranged kills should not strand the entire upgrade curve just off-screen.
+	# Only attract free XP, never steal a co-op pickup or consume a saved access card.
+	for pk in pickups:
+		if str(pk["magnet_player_id"]) == "" and str(pk["kind"]).begins_with("exp_"):
+			if hypot_xz(float(pk["x"]) - px, float(pk["z"]) - pz) <= 14.0:
+				pk["magnet_player_id"] = pid
+	fx_queue.append({
+		"type": "damage_text", "x": px, "y": 2.3, "z": pz,
+		"amount": 0, "is_crit": not big, "is_heal": big, "is_hurt": false,
+		"label": "%d 连击 · 回血" % streak if big else "%d 连击 · 加速" % streak,
+	})
+	fx_queue.append({"type": "ring_pulse", "x": px, "z": pz, "radius": 3.8 if big else 2.2, "color": color, "duration": 0.28})
+	fx_queue.append({"type": "sfx", "sound": "combo", "player_id": pid, "level": mini(6, int(streak / 10))})
+	if big:
+		fx_queue.append({"type": "particles", "x": px, "y": 0.8, "z": pz, "color": color, "count": 12, "speed": 5.0})
+		fx_queue.append({"type": "screen_shake", "player_id": pid, "intensity": 0.14, "duration": 0.12})
+
+
 func _handle_enemy_death(e: Dictionary, killer: Dictionary, from_chain: bool = false) -> void:
 	var idx: int = enemies.find(e)
 	if idx >= 0:
@@ -4412,28 +4661,32 @@ func _handle_enemy_death(e: Dictionary, killer: Dictionary, from_chain: bool = f
 			ally["credits"] = int(ally["credits"]) + 80
 			_open_yuumi_modal(ally)
 		fx_queue.append({
-			"type": "banner", "text": "★ 深层禁区攻破！全队获海克斯强化",
+			"type": "banner", "text": "禁区突破 · 全队获得星糖猫强化",
 			"subtext": "终局决战支援协议已就绪！", "tone": "evolve",
 		})
 
-	# Authentic Pillar Destruction Hazard: breaking a Boss Pillar triggers a 0.95s local blast ring!
+	# Shattering the last pillar interrupts the channel. Step out of the delayed local blast.
 	if ekind == "boss_pillar":
 		var ddef: Dictionary = GameCatalog.DIFFICULTIES[difficulty_id]
 		zones.append({
 			"id": _alloc_id(), "kind": "boss_circle", "owner_id": "",
 			"x": ex, "z": ez, "radius": 4.4,
 			"angle": 0.0, "arc": TAU, "length": 0.0, "width": 0.0,
-			"timer": 0.95, "duration": 0.95, "tick_timer": 0.0, "progress": 0.0,
-			"damage": 420.0 * float(ddef["dmg_mul"]), "evolved": false, "color": Color("#ff9f1c"),
+			"timer": 1.1, "duration": 1.1, "tick_timer": 0.0, "progress": 0.0,
+			"damage": 280.0 * float(ddef["dmg_mul"]), "evolved": false, "color": Color("#ff9f1c"),
 		})
 		fx_queue.append({"type": "particles", "x": ex, "y": 1.2, "z": ez, "color": Color("#ff9f1c"), "count": 20, "speed": 8.0})
 		fx_queue.append({"type": "sfx", "sound": "explosion"})
 		if str(killer["champion_id"]) == "jinx":
 			_trigger_jinx_excited(killer)
+		if boss_arena_active and pillar_channel_timer > 0.0 and not tutorial_mode:
+			_try_break_boss_channel(killer)
 		return
 
 	kill_count += 1
 	killer["kills"] = int(killer["kills"]) + 1
+	if not is_boss:
+		_record_combo(killer)
 	if str(killer["champion_id"]) == "jinx":
 		killer["jinx_kill_accum"] = int(killer["jinx_kill_accum"]) + 1
 		if is_elite or int(killer["jinx_kill_accum"]) >= 40:
@@ -4470,6 +4723,7 @@ func _handle_enemy_death(e: Dictionary, killer: Dictionary, from_chain: bool = f
 
 	if is_boss:
 		boss_arena_active = false
+		pillar_channel_timer = 0.0
 		if tutorial_director != null:
 			return
 		for p_vic in players:
@@ -4478,11 +4732,12 @@ func _handle_enemy_death(e: Dictionary, killer: Dictionary, from_chain: bool = f
 		outcome = "victory"
 		fx_queue.append({
 			"type": "banner",
-			"text": "★ 幻灵战队大捷 · 原初统帅亚托克斯已被斩落！",
-			"subtext": "硬核走位、准星控制与构筑运营完美通关！",
+			"text": "星糖小队大捷 · 墨潮巨灵消散！",
+			"subtext": "糖潮退去，星光又亮起来了。",
 			"tone": "evolve",
 		})
-		fx_queue.append({"type": "sfx", "sound": "evolve"})
+		fx_queue.append({"type": "ring_pulse", "x": ex, "z": ez, "radius": 12.0, "color": Color("#ffe18c"), "duration": 0.72})
+		fx_queue.append({"type": "sfx", "sound": "victory"})
 		return
 
 	if ekind == "coin_snatcher":
@@ -4507,6 +4762,8 @@ func _handle_enemy_death(e: Dictionary, killer: Dictionary, from_chain: bool = f
 		return
 
 	if is_elite:
+		fx_queue.append({"type": "ring_pulse", "x": ex, "z": ez, "radius": 4.5, "color": Color("#ffce61"), "duration": 0.38})
+		fx_queue.append({"type": "screen_shake", "intensity": 0.24, "duration": 0.16})
 		if gate_id != "gate_tier2":
 			spawn_pickup("access_card", ex, ez, 1.0)
 		var coin_cnt: int = 7 if has_perk(killer, "perk_golden_touch") else 4
@@ -4533,7 +4790,7 @@ func _trigger_jinx_excited(p: Dictionary) -> void:
 	fx_queue.append({
 		"type": "damage_text",
 		"x": float(p["x"]), "y": 1.8, "z": float(p["z"]), "amount": 0,
-		"is_crit": true, "is_heal": false, "is_hurt": false, "label": "罪恶快感! (+70急速)",
+		"is_crit": true, "is_heal": false, "is_hurt": false, "label": "爆米时间 · 急速 +70",
 	})
 	fx_queue.append({"type": "sfx", "sound": "level_up"})
 
@@ -4579,6 +4836,9 @@ func _update_pickups(dt: float) -> void:
 
 		if str(pk["magnet_player_id"]) != "":
 			var tp: Dictionary = get_player(str(pk["magnet_player_id"]))
+			if tp.is_empty() or bool(tp["dead"]):
+				tp = collector
+				pk["magnet_player_id"] = str(tp["id"])
 			var dx: float = float(tp["x"]) - float(pk["x"])
 			var dz: float = float(tp["z"]) - float(pk["z"])
 			var dist: float = hypot_xz(dx, dz)
@@ -5049,10 +5309,29 @@ func _open_level_up_modal(player: Dictionary, push_to_front: bool = false) -> vo
 		choices.append(p_lock.duplicate(true))
 		player["locked_choice"] = {}
 
+	# Reserve one offer for a second weapon, a matching passive or a signature
+	# upgrade. The other slots and paid rerolls retain the full randomized pool.
+	if not tutorial_mode and not push_to_front:
+		var signature: Dictionary = wlist[0]
+		var pair_id: String = str(GameCatalog.WEAPONS[str(signature["id"])]["paired_passive"])
+		var level: int = int(player["level"])
+		for offer in pool:
+			var useful: bool = false
+			if wlist.size() == 1:
+				useful = str(offer["kind"]) == "weapon_new"
+			elif not owned_p.has(pair_id) and (level % 3 == 0 or int(signature["level"]) >= 4):
+				useful = str(offer.get("passive_id", "")) == pair_id
+			elif level % 2 == 0:
+				useful = str(offer.get("weapon_id", "")) == str(signature["id"])
+			if useful:
+				if choices.is_empty() or get_choice_key(choices[0]) != get_choice_key(offer):
+					choices.append(offer)
+				break
+
 	for cand in pool:
 		if choices.size() >= 3:
 			break
-		if str(cand.get("kind", "")) == "rarity_perk":
+		if str(cand.get("kind", "")) == "rarity_perk" and (choices.is_empty() or get_choice_key(choices[0]) != get_choice_key(cand)):
 			choices.append(cand)
 			break
 
@@ -5071,7 +5350,7 @@ func _open_level_up_modal(player: Dictionary, push_to_front: bool = false) -> vo
 		choices.append({
 			"kind": "fallback_heal_gold",
 			"rarity": "common",
-			"title": "幻灵战地补给箱",
+			"title": "星糖补给箱",
 			"subtitle": "战地支援",
 			"gain_text": "💚 恢复 30% 生命  ·  +45 搜卡币",
 			"desc": "",
@@ -5121,7 +5400,7 @@ func _open_yuumi_modal(player: Dictionary, push_to_front: bool = false) -> void:
 			"gain_text": str(adef["desc"]),
 			"desc": "",
 			"color": adef["color"],
-			"badge": "海克斯契约",
+			"badge": "星糖契约",
 			"synergy": "",
 		})
 	if choices.is_empty():
@@ -5130,7 +5409,7 @@ func _open_yuumi_modal(player: Dictionary, push_to_front: bool = false) -> void:
 	var modal_obj: Dictionary = {
 		"player_id": str(player["id"]),
 		"mode": "yuumi_augment",
-		"title": "🐱 选择 1 项悠米海克斯强化",
+		"title": "选择一项星糖猫强化",
 		"subtitle": "",
 		"choices": choices,
 	}
@@ -5152,10 +5431,11 @@ func apply_modal_choice(choice_index: int, player_id: String = "") -> void:
 	var p_modals: Array = player["modals"]
 	if p_modals.is_empty():
 		return
-	var modal: Dictionary = p_modals.pop_front()
+	var modal: Dictionary = p_modals[0]
 	var choices: Array = modal["choices"]
 	if choice_index < 0 or choice_index >= choices.size():
 		return
+	p_modals.pop_front()
 	var c: Dictionary = choices[choice_index]
 	var cur_lock: Dictionary = player["locked_choice"]
 	if not cur_lock.is_empty() and get_choice_key(cur_lock) == get_choice_key(c):
@@ -5275,6 +5555,8 @@ func export_anchor_snapshot() -> Dictionary:
 			"lv": int(p["level"]),
 			"xp": snappedf(float(p["exp"]), 0.5),
 			"kills": int(p["kills"]),
+			"combo": int(p["combo_count"]), "best": int(p["best_combo"]),
+			"combo_t": float(p["combo_timer"]),
 			"cr": int(p["credits"]),
 		})
 
@@ -5303,6 +5585,7 @@ func export_anchor_snapshot() -> Dictionary:
 		"gates": unlocked_gates.duplicate(),
 		"sanctum": sanctum_cleared,
 		"spawn_anchor_cursor": _spawn_anchor_cursor,
+		"rush": [_rush_index, _rush_timer, _rush_start_kills, _rush_target],
 	}
 
 
@@ -5316,6 +5599,12 @@ func apply_anchor_snapshot(snap: Dictionary) -> void:
 	# A counter belongs to one simulation tick; never rewind it using a delayed snapshot.
 	if tick_diff == 0:
 		_spawn_anchor_cursor = maxi(0, int(snap.get("spawn_anchor_cursor", _spawn_anchor_cursor)))
+		var rush: Variant = snap.get("rush", [])
+		if rush is Array and rush.size() == 4:
+			_rush_index = int(rush[0])
+			_rush_timer = float(rush[1])
+			_rush_start_kills = int(rush[2])
+			_rush_target = int(rush[3])
 
 	kill_count = maxi(kill_count, int(snap.get("kills", kill_count)))
 	var gate_states: Dictionary = snap.get("gates", {})
@@ -5354,6 +5643,10 @@ func apply_anchor_snapshot(snap: Dictionary) -> void:
 					var s_dead: bool = bool(sp.get("dead", p["dead"]))
 					p["dead"] = s_dead
 					p["kills"] = maxi(int(p["kills"]), int(sp.get("kills", p["kills"])))
+					p["best_combo"] = maxi(int(p["best_combo"]), int(sp.get("best", 0)))
+					if tick_diff == 0 and sp.has("combo") and sp.has("combo_t"):
+						p["combo_count"] = int(sp["combo"])
+						p["combo_timer"] = clampf(float(sp["combo_t"]), 0.0, COMBO_WINDOW)
 					if s_dead:
 						p["hp"] = 0.0
 						p["revive_progress"] = float(sp.get("rev", p["revive_progress"]))
@@ -5402,9 +5695,12 @@ func _spawn_enemy_at(kind: String, px: float, pz: float) -> Dictionary:
 	var edef: Dictionary = GameCatalog.get_map_enemy_profile(map_id, kind)
 	var ddef: Dictionary = GameCatalog.DIFFICULTIES[difficulty_id]
 	var prog: float = clampf(elapsed_time / target_boss_time, 0.0, 1.15)
-	# Calibrated to our controlled 15x-22x Additive Player DPS Ceiling:
-	# Wave HP scales 1.0x -> ~7.5x on Story, ~16x on Hard, ~31x on Extreme!
-	var t_scale: float = 1.0 + prog * 2.0 + pow(prog, 2.0) * 4.5
+	# A solo starter should pop early bugs in 1-2 hits; later packs test the whole deck.
+	var t_scale: float = 1.0 + prog * 2.0 + prog * prog * 4.5
+	if not tutorial_mode:
+		t_scale *= lerpf(0.38, 0.90, smoothstep(5.0, 60.0, elapsed_time))
+		if kind in ["elite_bruiser", "gate_loader_mech", "syndicate_enforcer", "mutant_matriarch"]:
+			t_scale *= 0.72
 	var cscale: Dictionary = get_coop_scaling()
 	var p_scale: float = float(cscale["mob_hp_mul"])
 	var e_hp: float = maxf(40.0, roundf(float(edef["base_hp"]) * t_scale * p_scale * float(ddef["hp_mul"])))
@@ -5490,10 +5786,28 @@ func _find_nearest_alive_player(x: float, z: float) -> Dictionary:
 	return best
 
 
-func _find_nearest_enemy(x: float, z: float, max_range: float, elite_only: bool) -> Dictionary:
+func _auto_target(x: float, z: float, max_range: float) -> Dictionary:
+	if pillar_channel_timer > 0.0 and not tutorial_mode:
+		var best: Dictionary = {}
+		var best_dist: float = minf(12.0, max_range)
+		for e in enemies:
+			if str(e["kind"]) != "boss_pillar":
+				continue
+			var dist: float = hypot_xz(float(e["x"]) - x, float(e["z"]) - z)
+			if dist <= best_dist:
+				best_dist = dist
+				best = e
+		if not best.is_empty():
+			return best
+	return _find_nearest_enemy(x, z, max_range, false)
+
+
+func _find_nearest_enemy(x: float, z: float, max_range: float, elite_only: bool, exclude_id: int = -1) -> Dictionary:
 	var best: Dictionary = {}
 	var best_d: float = max_range
 	for e in enemies:
+		if exclude_id >= 0 and int(e["id"]) == exclude_id:
+			continue
 		if elite_only and not bool(e["is_elite"]) and not bool(e["is_boss"]):
 			continue
 		var d: float = hypot_xz(float(e["x"]) - x, float(e["z"]) - z)

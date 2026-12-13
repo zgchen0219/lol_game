@@ -1,121 +1,192 @@
 class_name MinimapRadar
 extends Control
-## Real-time tactical radar minimap showing obstacles, Boss 20.5m Locked Ring,
-## Abyssal Pillars, Yuumi Vases / Yarn-Ball Goal, Shrines, Roulette Slots, and Hordes!
+## Keep the whole *selected* map in view. Tier I shouldn't be a tiny square
+## inside unused Tier III space. Draw threats before goals, and players last.
+
+const INK := Color("#251c41")
+const GOLD := Color("#ffdc79")
+const MINT := Color("#90eed6")
+const ROSE := Color("#ff7498")
+const SKY := Color("#82dcff")
+const LILAC := Color("#d3a7ff")
 
 var world_ref: SimWorld = null
 var local_player_id: String = "p1"
+var _objective: Dictionary = {}
+var _origin := Vector2.ZERO
+var _scale: float = 1.0
+var _pulse: float = 0.0
+var _rim := UiThemeHelper.make_panel_box(Color("#251c41", 0.95), Color("#9483b3"), 2, 17, 0)
 
 
 func _ready() -> void:
-	custom_minimum_size = Vector2(156, 156)
+	custom_minimum_size = Vector2(166, 166)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	clip_contents = true
 
 
-func update_radar(world: SimWorld, pid: String) -> void:
+func update_radar(world: SimWorld, pid: String, objective: Dictionary = {}) -> void:
 	world_ref = world
 	local_player_id = pid
+	_objective = objective
 	queue_redraw()
 
 
 func _to_map_pt(wx: float, wz: float) -> Vector2:
-	var half: float = SimWorld.WORLD_HALF_SIZE
-	var nx: float = clampf((wx + half) / (half * 2.0), 0.02, 0.98)
-	var nz: float = clampf((wz + half) / (half * 2.0), 0.02, 0.98)
-	return Vector2(nx * size.x, nz * size.y)
+	return _origin + Vector2(wx, wz) * _scale
+
+
+func _point(item: Dictionary) -> Vector2:
+	return _to_map_pt(float(item["x"]), float(item["z"]))
 
 
 func _draw() -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.04, 0.07, 0.15, 0.88), true)
-	draw_rect(Rect2(Vector2.ZERO, size), Color("#4deeea"), false, 1.5)
-
+	draw_style_box(_rim, Rect2(Vector2.ZERO, size))
 	if world_ref == null:
 		return
 
-	var scale_f: float = size.x / (SimWorld.WORLD_HALF_SIZE * 2.0)
+	var tier: int = world_ref.map_tier
+	_scale = (minf(size.x, size.y) - 22.0) / (92.0 if tier == 1 else 124.0)
+	_origin = size * 0.5 - Vector2(16.0 if tier == 3 else 0.0, -16.0 if tier >= 2 else 0.0) * _scale
+	_pulse = sin(world_ref.elapsed_time * 5.0) * 0.5 + 0.5
+	var core := Rect2(_to_map_pt(-46, -46), Vector2.ONE * 92.0 * _scale)
+	draw_rect(core, Color("#453962"))
+	if tier >= 2:
+		_wing(Rect2(_to_map_pt(-46, -78), Vector2(92, 32) * _scale), "gate_tier2")
+	if tier == 3:
+		_wing(Rect2(_to_map_pt(46, -46), Vector2(32, 92) * _scale), "gate_tier3")
+	for i in range(1, 4):
+		var offset := float(i) * core.size.x / 4.0
+		var v := Vector2(offset, 0)
+		var h := Vector2(0, offset)
+		draw_line(core.position + v, core.position + v + Vector2(0, core.size.y), Color(Color.WHITE, 0.10))
+		draw_line(core.position + h, core.position + h + Vector2(core.size.x, 0), Color(Color.WHITE, 0.10))
+	_draw_obstacles()
+	if world_ref.boss_arena_active:
+		var center: Vector2 = _to_map_pt(world_ref.boss_arena_x, world_ref.boss_arena_z)
+		draw_arc(center, world_ref.boss_arena_radius * _scale, 0, TAU, 42, ROSE, 1.9, true)
+	# Dense hordes shouldn't obscure the thing the player needs to find.
+	var priority: Array[Dictionary] = []
+	for enemy in world_ref.enemies:
+		var kind: String = str(enemy["kind"])
+		if bool(enemy["is_boss"]) or bool(enemy["is_elite"]) or kind in ["boss_pillar", "loot_beetle"]:
+			priority.append(enemy)
+		elif kind == "coin_snatcher" and int(enemy.get("stolen_credits", 0)) > 0:
+			priority.append(enemy)
+		else:
+			var color := Color("#ef7fa0", 0.72)
+			if kind == "baneling":
+				color = Color("#c2ff80")
+			elif kind == "abyss_hopper":
+				color = MINT
+			draw_circle(_point(enemy), 1.55, color)
+	_draw_landmarks()
+	for enemy in priority:
+		var pt := _point(enemy)
+		if bool(enemy["is_boss"]):
+			_ring(pt, 8.0 + _pulse * 2.0, ROSE)
+			_diamond(pt, 6.4, ROSE)
+		elif str(enemy["kind"]) == "boss_pillar":
+			_diamond(pt, 5.0, Color("#ffb963"))
+		elif str(enemy["kind"]) == "coin_snatcher":
+			_ring(pt, 4.0 + _pulse, GOLD)
+		else:
+			_disc(pt, 3.7, GOLD)
+	if bool(_objective.get("has_target", false)):
+		var target := _to_map_pt(float(_objective["target_x"]), float(_objective["target_z"]))
+		var origin := _point(world_ref.get_player(local_player_id))
+		if origin.distance_to(target) > 10.0:
+			draw_dashed_line(origin, target, GOLD, 1.8, 3.0)
+		_ring(target, 6.0 + _pulse * 2.5, GOLD)
+	for player in world_ref.players:
+		if str(player["id"]) != local_player_id:
+			_draw_player(player, false)
+	_draw_player(world_ref.get_player(local_player_id), true)
 
+
+func _wing(rect: Rect2, gate: String) -> void:
+	var opened: bool = bool(world_ref.unlocked_gates[gate])
+	draw_rect(rect, Color("#395269") if opened else Color("#30274d"))
+	draw_rect(rect, Color(MINT if opened else LILAC, 0.50), false, 1.0)
+
+
+func _draw_obstacles() -> void:
+	var bounds := Rect2(Vector2.ONE * 8, size - Vector2.ONE * 16)
 	for obs in world_ref.obstacles:
 		if not bool(obs.get("active", true)):
 			continue
-		var tl: Vector2 = _to_map_pt(float(obs["x"]) - float(obs["half_w"]), float(obs["z"]) - float(obs["half_d"]))
-		var sz := Vector2(float(obs["half_w"]) * 2.0 * scale_f, float(obs["half_d"]) * 2.0 * scale_f)
-		var gate_id: String = str(obs.get("gate_id", ""))
-		if not gate_id.is_empty():
-			var axis: Vector2 = Vector2(sz.x, 0) if sz.x > sz.y else Vector2(0, sz.y)
-			var center: Vector2 = tl + sz * 0.5
-			draw_line(center - axis * 0.5, center + axis * 0.5, Color("#ff2a55") if gate_id == "gate_tier2" else Color("#c77dff"), 3.0)
+		var half := Vector2(float(obs["half_w"]), float(obs["half_d"])) * _scale
+		var rect := Rect2(_point(obs) - half, half * 2).intersection(bounds)
+		if not rect.has_area():
+			continue
+		var gate: String = str(obs.get("gate_id", ""))
+		if gate.is_empty():
+			draw_rect(rect, Color("#7c709a", 0.86))
 		else:
-			draw_rect(Rect2(tl, sz), Color(0.28, 0.38, 0.58, 0.75), true)
+			var axis := Vector2(rect.size.x, 0) if rect.size.x > rect.size.y else Vector2(0, rect.size.y)
+			draw_line(rect.get_center() - axis * 0.5, rect.get_center() + axis * 0.5, ROSE if gate == "gate_tier2" else LILAC, 3.0)
 
-	if world_ref.boss_arena_active:
-		var ac: Vector2 = _to_map_pt(world_ref.boss_arena_x, world_ref.boss_arena_z)
-		draw_arc(ac, world_ref.boss_arena_radius * scale_f, 0.0, TAU, 28, Color("#ff2a55"), 2.0)
 
-	if not world_ref.active_yuumi_quest.is_empty() and str(world_ref.active_yuumi_quest["kind"]) == "yarn_ball":
-		var q: Dictionary = world_ref.active_yuumi_quest
-		var b_pt: Vector2 = _to_map_pt(float(q["ball_x"]), float(q["ball_z"]))
-		var g_pt: Vector2 = _to_map_pt(float(q["goal_x"]), float(q["goal_z"]))
-		draw_arc(g_pt, 5.0, 0.0, TAU, 14, Color("#ffe066"), 2.0)
-		draw_circle(b_pt, 3.6, Color("#00f5d4"))
-
-	for c in world_ref.crates:
-		if str(c["kind"]) in ["yuumi_vase", "cryo_canister"]:
-			var v_pt: Vector2 = _to_map_pt(float(c["x"]), float(c["z"]))
-			draw_circle(v_pt, 2.8, Color("#4deeea"))
-
-	for z in world_ref.zones:
-		var kind: String = str(z["kind"])
-		var pt: Vector2 = _to_map_pt(float(z["x"]), float(z["z"]))
-		match kind:
+func _draw_landmarks() -> void:
+	var quest: Dictionary = world_ref.active_yuumi_quest
+	if not quest.is_empty() and str(quest["kind"]) == "yarn_ball":
+		_ring(_to_map_pt(float(quest["goal_x"]), float(quest["goal_z"])), 5.0, GOLD)
+		_disc(_to_map_pt(float(quest["ball_x"]), float(quest["ball_z"])), 3.6, MINT)
+	for crate in world_ref.crates:
+		if str(crate["kind"]) in ["yuumi_vase", "cryo_canister"]:
+			_disc(_point(crate), 2.7, SKY)
+	for zone in world_ref.zones:
+		var pt := _point(zone)
+		match str(zone["kind"]):
 			"healing_beacon":
-				if float(z["progress"]) >= 1.0:
-					draw_circle(pt, 3.0, Color("#38f2af"))
+				_cross(pt, MINT if float(zone["progress"]) >= 1.0 else Color(MINT, 0.4))
 			"cursed_shrine":
-				draw_rect(Rect2(pt - Vector2(4.0, 1.5), Vector2(8.0, 3.0)), Color("#ff2a55"), true)
-				draw_rect(Rect2(pt - Vector2(1.5, 4.0), Vector2(3.0, 8.0)), Color("#ff2a55"), true)
+				_cross(pt, ROSE)
 			"gamble_slot":
-				if float(z["timer"]) <= 0.0:
-					draw_arc(pt, 4.0, 0.0, TAU, 12, Color("#ffe066"), 1.8)
+				if float(zone["timer"]) <= 0.0:
+					_ring(pt, 4.0, GOLD)
 			"auto_turret", "vip_gamble_slot", "gene_pod", "jump_pad":
-				draw_circle(pt, 3.5, Color(z["color"]))
+				_disc(pt, 3.2, Color(zone["color"]))
 			"map_device":
-				var ready: bool = float(z["progress"]) >= 1.0 or float(z["timer"]) > 0.0
-				draw_circle(pt, 4.5 if ready else 2.6, Color("#00f5d4") if ready else Color(1, 1, 1, 0.25))
+				var ready: bool = float(zone["progress"]) >= 1.0 or float(zone["timer"]) > 0.0
+				_disc(pt, 4.0 if ready else 2.6, MINT if ready else Color(1, 1, 1, 0.36))
 			"yuumi_zone":
-				draw_circle(pt, 5.2, Color("#4deeea"))
+				_disc(pt, 5.0, SKY)
 			"belveth_trial":
-				draw_circle(pt, 5.2, Color("#b589ff"))
+				_disc(pt, 5.0, LILAC)
+	for pickup in world_ref.pickups:
+		if str(pickup["kind"]) == "access_card":
+			_diamond(_point(pickup), 4.3 + _pulse, GOLD)
 
-	for pk in world_ref.pickups:
-		if str(pk["kind"]) == "access_card":
-			var pt: Vector2 = _to_map_pt(float(pk["x"]), float(pk["z"]))
-			draw_rect(Rect2(pt - Vector2(3.5, 3.5), Vector2(7.0, 7.0)), Color("#ffe066"), true)
 
-	for e in world_ref.enemies:
-		var pt: Vector2 = _to_map_pt(float(e["x"]), float(e["z"]))
-		var ekind: String = str(e["kind"])
-		if bool(e["is_boss"]):
-			draw_circle(pt, 6.0, Color("#ff2a55"))
-		elif ekind == "boss_pillar":
-			draw_rect(Rect2(pt - Vector2(4.5, 4.5), Vector2(9.0, 9.0)), Color("#ff9f1c"), true)
-		elif ekind == "coin_snatcher" and int(e.get("stolen_credits", 0)) > 0:
-			draw_circle(pt, 3.4, Color(1.0, 0.84, 0.2, 0.71 + sin(world_ref.elapsed_time * 11.0) * 0.28))
-		elif bool(e["is_elite"]) or ekind == "loot_beetle":
-			draw_circle(pt, 4.2, Color("#ffc845"))
-		elif ekind == "baneling":
-			draw_circle(pt, 1.8, Color("#80ff72"))
-		elif ekind == "abyss_hopper":
-			draw_circle(pt, 1.8, Color("#00f5d4"))
-		else:
-			draw_circle(pt, 1.4, Color(0.85, 0.35, 0.65, 0.72))
+func _draw_player(player: Dictionary, local: bool) -> void:
+	var pt := _point(player)
+	if bool(player["dead"]):
+		_ring(pt, 6.2 + _pulse, GOLD)
+		_cross(pt, ROSE)
+	elif local:
+		draw_circle(pt, 9.0 + _pulse * 2.0, Color(MINT, 0.23))
+		_ring(pt, 6.9, MINT)
+		_disc(pt, 4.0, Color.WHITE)
+	else:
+		_disc(pt, 3.8, MINT)
 
-	for p in world_ref.players:
-		var pt: Vector2 = _to_map_pt(float(p["x"]), float(p["z"]))
-		var is_me: bool = (str(p["id"]) == local_player_id)
-		if bool(p["dead"]):
-			draw_arc(pt, 6.2, 0.0, TAU, 14, Color("#ffc845"), 2.0)
-			draw_circle(pt, 3.2, Color("#ff2a55"))
-		else:
-			draw_circle(pt, 4.2 if is_me else 3.5, Color.WHITE if is_me else Color("#38f2af"))
-		if is_me:
-			draw_rect(Rect2(pt - Vector2(15, 11), Vector2(30, 22)), Color(1, 1, 1, 0.22), false, 1.0)
+
+func _disc(pt: Vector2, radius: float, tint: Color) -> void:
+	draw_circle(pt, radius + 1.0, INK)
+	draw_circle(pt, radius, tint, true, -1, true)
+
+
+func _ring(pt: Vector2, radius: float, tint: Color) -> void:
+	draw_arc(pt, radius, 0.0, TAU, 24, tint, 1.8, true)
+
+
+func _diamond(pt: Vector2, radius: float, tint: Color) -> void:
+	draw_colored_polygon(PackedVector2Array([pt + Vector2.UP * radius, pt + Vector2.RIGHT * radius,
+		pt + Vector2.DOWN * radius, pt + Vector2.LEFT * radius]), tint)
+
+
+func _cross(pt: Vector2, tint: Color) -> void:
+	draw_circle(pt, 5.4, INK)
+	draw_rect(Rect2(pt - Vector2(4, 1.35), Vector2(8, 2.7)), tint)
+	draw_rect(Rect2(pt - Vector2(1.35, 4), Vector2(2.7, 8)), tint)

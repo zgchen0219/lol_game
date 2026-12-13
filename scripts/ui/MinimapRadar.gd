@@ -95,9 +95,13 @@ func _draw() -> void:
 	if bool(_objective.get("has_target", false)):
 		var target := _to_map_pt(float(_objective["target_x"]), float(_objective["target_z"]))
 		var origin := _point(world_ref.get_player(local_player_id))
-		if origin.distance_to(target) > 10.0:
-			draw_dashed_line(origin, target, GOLD, 1.8, 3.0)
-		_ring(target, 6.0 + _pulse * 2.5, GOLD)
+		var early := str(_objective.get("kind", "")) == "opening_tactic"
+		var tint := MINT if early else GOLD
+		if origin.distance_to(target) > (6.0 if early else 10.0):
+			draw_dashed_line(origin, target, tint, 2.0 if early else 1.8, 3.0)
+		_ring(target, 6.0 + _pulse * 2.5, tint)
+		if early:
+			_diamond(target, 4.0, tint)
 	for player in world_ref.players:
 		if str(player["id"]) != local_player_id:
 			_draw_player(player, false)

@@ -4,6 +4,9 @@ extends Node
 
 const FIXED_DT: float = 1.0 / 60.0
 const SETTINGS_FILE: String = "user://arcade_settings.cfg"
+const VISUAL_NAMES := ["省电", "均衡", "流畅"]
+const VISUAL_FPS := [30, 45, 60]
+const WORLD_SCALE := [0.70, 0.86, 1.0]
 
 var stage_3d: BattleStage3D
 var sfx: SynthSfx
@@ -22,6 +25,7 @@ var _queued_e: bool = false
 var _queued_r: bool = false
 var _last_solo_run: Dictionary = {}
 var _settings := ConfigFile.new()
+var visual_quality: int = 1
 var _net_frames_processed: int = 0
 var _net_substep_queue: Array[Dictionary] = []
 var _net_sim_accum: float = 0.0
@@ -54,6 +58,7 @@ func _ready() -> void:
 
 	lobby_view.start_match_requested.connect(start_match)
 	lobby_view.start_tutorial_requested.connect(_on_start_tutorial)
+	lobby_view.visual_mode_toggle_requested.connect(_cycle_visual_quality)
 	NetworkManager.match_start_received.connect(_on_network_match_start)
 	NetworkManager.return_lobby_received.connect(_do_return_to_lobby_local)
 
@@ -145,10 +150,42 @@ func _pause_on_focus_loss() -> void:
 
 func _load_arcade_settings() -> void:
 	_settings.load(SETTINGS_FILE)
+	var default_quality: int = 0 if OS.has_feature("web") or OS.has_feature("macos") else 1
+	visual_quality = clampi(int(_settings.get_value("video", "visual_quality", default_quality)), 0, 2)
+	_apply_visual_quality()
 	sfx.muted = bool(_settings.get_value("audio", "muted", false))
 	hud_view.set_mute_icon(sfx.muted)
 	if DisplayServer.get_name() != "headless" and bool(_settings.get_value("video", "fullscreen", false)):
 		get_window().mode = Window.MODE_FULLSCREEN
+
+
+func _apply_visual_quality() -> void:
+	var viewport := get_viewport()
+	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+	viewport.scaling_3d_scale = WORLD_SCALE[visual_quality]
+	viewport.msaa_3d = Viewport.MSAA_DISABLED if visual_quality < 2 else Viewport.MSAA_2X
+	if stage_3d.has_method("set_visual_quality"):
+		stage_3d.call("set_visual_quality", visual_quality)
+	lobby_view.set_visual_mode_caption(visual_quality)
+	hud_view.set_visual_mode(visual_quality)
+	_update_frame_budget()
+
+
+func _update_frame_budget() -> void:
+	# Simulation remains 60 Hz. Presentation can idle in menus and paused solo runs.
+	var inactive := world == null or (not world.is_coop and (is_paused or world.outcome != "playing" or world.has_blocking_modal()))
+	var target: int = mini(VISUAL_FPS[visual_quality], 24) if inactive else VISUAL_FPS[visual_quality]
+	if Engine.max_fps != target:
+		Engine.max_fps = target
+
+
+func _cycle_visual_quality() -> void:
+	visual_quality = (visual_quality + 1) % VISUAL_NAMES.size()
+	_apply_visual_quality()
+	_settings.set_value("video", "visual_quality", visual_quality)
+	_settings.save(SETTINGS_FILE)
+	if world != null:
+		hud_view.show_banner({"text": VISUAL_NAMES[visual_quality] + "模式", "subtext": "%d FPS 上限 · F9 切换" % VISUAL_FPS[visual_quality], "priority": 1})
 
 
 func _toggle_mute() -> void:
@@ -307,6 +344,10 @@ func _toggle_pause() -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_F9:
+			_cycle_visual_quality()
+			get_viewport().set_input_as_handled()
+			return
 		if event.keycode == KEY_F11:
 			_toggle_fullscreen()
 			get_viewport().set_input_as_handled()
@@ -370,6 +411,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _process(delta: float) -> void:
+	_update_frame_budget()
 	if world == null:
 		return
 
@@ -417,20 +459,20 @@ func _process(delta: float) -> void:
 				_net_sim_accum = minf(_net_sim_accum + clamped_dt * 0.5, FIXED_DT * 0.99)
 			else:
 				var pace_scale: float = 1.0
-				var max_steps: int = 1
+				var max_steps: int = maxi(1, ceili(clamped_dt / FIXED_DT))
 				if q_size == 1:
 					pace_scale = 0.90
 				elif q_size <= 5:
 					pace_scale = 1.00
 				elif q_size <= 10:
 					pace_scale = 1.08
-					max_steps = 2
+					max_steps = maxi(max_steps, 2)
 				elif q_size <= 18:
 					pace_scale = 1.25
-					max_steps = 2
+					max_steps = maxi(max_steps, 2)
 				else:
 					pace_scale = 1.65
-					max_steps = 4
+					max_steps = maxi(max_steps, 4)
 
 				_net_sim_accum = minf(_net_sim_accum + clamped_dt * pace_scale, FIXED_DT * float(max_steps + 1))
 				var steps_done: int = 0
@@ -521,8 +563,20 @@ func _sample_and_submit_local_input(dt: float = 0.016) -> void:
 func _run_release_flow_test() -> void:
 	MetaProgression.active_save_path = "user://arcade_flow_%d.json" % OS.get_process_id()
 	assert(lobby_view.visible and not hud_view.visible, "Lobby must be the first screen")
+	assert(Engine.max_fps == 24, "The lobby must idle at 24 FPS")
+	var prior_visual := visual_quality
+	visual_quality = 0
+	_apply_visual_quality()
 	lobby_view.start_match_requested.emit("jinx", "warehouse", "story", 8.0)
 	assert(world != null and hud_view.visible and not lobby_view.visible, "Solo launch did not enter arena")
+	_update_frame_budget()
+	assert(Engine.max_fps == 30 and get_viewport().msaa_3d == Viewport.MSAA_DISABLED, "Eco must cap graphics at 30 FPS without MSAA")
+	_cycle_visual_quality()
+	assert(Engine.max_fps == 45, "The first visual toggle must select Balanced")
+	_cycle_visual_quality()
+	assert(Engine.max_fps == 60, "The second visual toggle must select Smooth")
+	visual_quality = prior_visual
+	_apply_visual_quality()
 	var pid: String = NetworkManager.local_player_id
 	_pause_on_focus_loss()
 	assert(is_paused, "Solo focus loss did not pause")
@@ -660,7 +714,12 @@ func _run_automated_smoke_test() -> void:
 				world.step(FIXED_DT, NetworkManager.consume_tick_inputs())
 			assert(int(p0["hop_count"]) > hops_before, "Riven failed to Bunny Hop when moving!")
 			assert(float(p0["shield"]) > 0.0, "Riven Bunny Hop failed to grant temporary shield!")
-			# Allow the scaled hold time and decay, without refreshing the shield from enemy hits.
+			# Isolate the hop shield: the deliberately maxed test deck can refresh
+			# a separate resonance shield from kills during the decay interval.
+			p0["weapons"].resize(1)
+			p0["arsenal_resonance"] = 0
+			world.enemies.clear()
+			world.projectiles.clear()
 			var shield_decay_seconds: float = float(p0["shield"]) / (1.8 * float(p0["max_shield"]))
 			var shield_ticks: int = ceili((float(p0["shield_timer"]) + shield_decay_seconds) / FIXED_DT) + 2
 			p0["invuln_timer"] = float(shield_ticks) * FIXED_DT + 0.1
@@ -1047,7 +1106,8 @@ func _make_scaling_smoke_world(count: int) -> SimWorld:
 		roster.append({"id": "p%d" % (idx + 1), "name": "Test %d" % (idx + 1),
 			"champion_id": "yasuo" if idx == 0 else "jinx", "upgrades": {}})
 	var instance := SimWorld.new()
-	instance.setup(7351, roster, {}, 240.0, "warehouse", "story", count > 1)
+	# Exercise the common co-op curve at every roster size; solo has its own authored opening.
+	instance.setup(7351, roster, {}, 240.0, "warehouse", "story", true)
 	return instance
 
 
@@ -1132,7 +1192,9 @@ func _smoke_check_round_robin() -> void:
 
 func _smoke_check_champion_hp_bars() -> void:
 	hud_view.show()
-	var single: SimWorld = _make_scaling_smoke_world(1)
+	var single := SimWorld.new()
+	var solo_roster: Array[Dictionary] = [{"id": "p1", "champion_id": "yasuo", "upgrades": {}}]
+	single.setup(7351, solo_roster, {}, 240.0, "warehouse", "story", false)
 	var player: Dictionary = single.players[0]
 	player["hp"] = 900.0
 	player["shield"] = 250.0

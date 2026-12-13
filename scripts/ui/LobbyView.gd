@@ -5,6 +5,10 @@ extends Control
 
 signal start_match_requested(champion_id: String, map_id: String, difficulty_id: String, target_boss_time: float)
 signal start_tutorial_requested()
+signal visual_mode_toggle_requested()
+
+var _visual_mode: int = 1
+var _visual_button: Button
 
 enum Sheet { NONE, UPGRADES, STAMPS, ROOM }
 
@@ -288,6 +292,17 @@ func _heroes() -> void:
 	_label(book, Rect2(539, -1, 30, 54), "›", 29, GOLD, true)
 
 
+func _route_tip(map_id: String) -> String:
+	match map_id:
+		"warehouse":
+			return "贴着货箱转弯，把追兵排成一列。踩亮蓝圈，等激光扫穿怪群。"
+		"outskirts":
+			return "先沿街口兜圈，把两路追兵聚在一起，再用赏金空袭炸开缺口。"
+		"lab":
+			return "从侧面绕开牵引怪，启动反应堆；趁超频和冰冻控场打穿包围。"
+	return str(GameCatalog.MAPS[map_id]["desc"])
+
+
 func _mission() -> void:
 	var side := _panel(_board, Rect2(660, 102, 648, 648), PANEL)
 	var spec := GameCatalog.parse_map_spec(_selected_map_spec())
@@ -295,7 +310,7 @@ func _mission() -> void:
 	var tier := int(spec["tier"])
 	var diff := _selected_difficulty()
 	_label(side, Rect2(26, 14, 230, 41), "选择战区", 24, PAPER, true)
-	var objective := "房主选择战区和规则" if _host_locked else "击退怪潮，打倒最终首领！"
+	var objective := "房主选择战区和规则" if _host_locked else "先借机关破围，再靠进化清场"
 	_label(side, Rect2(257, 15, 364, 39), objective, 16, MINT, true, HORIZONTAL_ALIGNMENT_RIGHT)
 	for i in GameCatalog.MAP_ORDER.size():
 		var mid := GameCatalog.MAP_ORDER[i]
@@ -304,13 +319,13 @@ func _mission() -> void:
 		var map_card := _button(side, Rect2(26 + 203 * i, 66, 190, 137), "Map_" + mid, "",
 			_select_rule.bind("Map", mid), MAP_COLORS[i] if selected else FIELD, 17, _host_locked)
 		map_card.accessibility_name = str(map_data["name"]) + ("，已选中" if selected else "")
-		map_card.tooltip_text = str(map_data["desc"])
+		map_card.tooltip_text = _route_tip(mid)
 		_art(map_card, Rect2(6, 6, 178, 86), _draw_postcard.bind(i))
 		_label(map_card, Rect2(3, 94, 184, 36), str(map_data["name"]), 18,
 			INK if selected else PAPER, true, HORIZONTAL_ALIGNMENT_CENTER)
 		if selected:
 			_check(map_card, Vector2(166, 22))
-	_paragraph(side, Rect2(28, 217, 593, 52), str(GameCatalog.MAPS[map_id]["desc"]), 16, MUTED)
+	_paragraph(side, Rect2(28, 217, 593, 52), _route_tip(map_id), 16, MUTED)
 	_rule_row(side, 280, "战区规模", "Tier", GameCatalog.MAP_TIER_ORDER, tier, MINT)
 	_label(side, Rect2(28, 334, 593, 32), str(GameCatalog.MAP_TIERS[tier]["desc"]), 15, MUTED)
 	_rule_row(side, 382, "战斗难度", "Difficulty", GameCatalog.DIFFICULTY_ORDER, diff, PINK)
@@ -351,9 +366,18 @@ func _rule_row(parent: Control, y: int, title: String, key: String, options: Arr
 			_check(item, Vector2(18, 23))
 
 
+func set_visual_mode_caption(mode: int) -> void:
+	_visual_mode = clampi(mode, 0, 2)
+	if is_instance_valid(_visual_button):
+		_visual_button.text = ["省电 · 30 FPS", "均衡 · 45 FPS", "流畅 · 60 FPS"][_visual_mode]
+
+
 func _footer() -> void:
-	_label(_board, Rect2(20, 766, 825, 38), "WASD  移动      C / 右键  切换瞄准      E / R  技能      Esc  暂停      M  静音      F11  全屏", 15, MUTED, true)
-	_label(_board, Rect2(851, 766, 450, 38), "出击 %d   ·   胜利 %d   ·   最高击破 %d" % [
+	_label(_board, Rect2(20, 766, 692, 38), "WASD 移动   C / 右键 瞄准   E / R 技能   Esc 暂停   M 静音   F11 全屏", 15, MUTED, true)
+	_visual_button = _button(_board, Rect2(705, 765, 182, 41), "VisualMode", "", func() -> void: visual_mode_toggle_requested.emit(), FIELD, 16)
+	_visual_button.tooltip_text = "切换省电、均衡、流畅画面（F9）"
+	set_visual_mode_caption(_visual_mode)
+	_label(_board, Rect2(901, 766, 400, 38), "出击 %d   ·   胜利 %d   ·   最高击破 %d" % [
 		MetaProgression.total_runs, MetaProgression.victories, MetaProgression.best_kills],
 		15, MUTED, false, HORIZONTAL_ALIGNMENT_RIGHT)
 

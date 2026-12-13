@@ -14,6 +14,8 @@ const RUSH_DURATION: float = 9.0
 const ENDURANCE_BOSS_TIME: float = 600.0
 const BOSS_PILLAR_HP_RATIO: float = 0.75
 const BOSS_PHASE_TWO_HP_RATIO: float = 0.52
+const OPENING_FORMATION_TIMES: Array[float] = [5.0, 12.8, 23.0]
+const OPENING_TACTIC_WINDOW: float = 35.0
 
 var rng: RandomNumberGenerator = RandomNumberGenerator.new()
 var map_id: String = "warehouse"
@@ -141,6 +143,9 @@ var _rush_start_kills: int = 0
 var _rush_target: int = 0
 var _airstrike_burst_left: int = 0
 var _airstrike_burst_timer: float = 0.0
+var _airstrike_origin: Vector2 = Vector2.ZERO
+var _airstrike_owner_id: String = ""
+var _opening_formation: int = 0
 var _elite_milestones: Array[float] = []
 var _yuumi_milestones: Array[float] = []
 var _encircle_milestones: Array[float] = []
@@ -191,6 +196,7 @@ func setup(
 	_encircle_milestones.clear()
 	_rush_index = 0
 	_rush_timer = 0.0
+	_opening_formation = 0
 	_stampede_timer = 66.0
 	for beat in range(0, int(target_boss_time), 64):
 		if beat + 38 < target_boss_time - 12.0:
@@ -212,7 +218,9 @@ func setup(
 	# Two visible opening groups, close enough to engage immediately but not on top of the player.
 	for _c in range(2):
 		_spawn_enemy_cluster("swarmling", 3, rng.randf_range(9.5, 12.5))
-	for _b in range(15):
+	if _uses_tactical_curve():
+		_build_opening_props()
+	for _b in range(13 if _uses_tactical_curve() else 15):
 		_spawn_random_crate()
 
 	var mdef: Dictionary = GameCatalog.MAPS[map_id]
@@ -221,7 +229,7 @@ func setup(
 	fx_queue.append({
 		"type": "banner",
 		"text": "%s · %s" % [str(mdef["name"]), str(ddef["name"])],
-		"subtext": "%s · 移动自动攻击，收集星糖升级。每 10 连击缩短技能冷却！" % str(cdef0["combat_style"]),
+		"subtext": _opening_map_tip() if _uses_tactical_curve() else "%s · 移动自动攻击，收集星糖升级。每 10 连击缩短技能冷却！" % str(cdef0["combat_style"]),
 		"tone": "info",
 	})
 
@@ -230,6 +238,40 @@ func _alloc_id() -> int:
 	var cur: int = _next_id
 	_next_id += 1
 	return cur
+
+
+func _uses_tactical_curve() -> bool:
+	# Keep the established co-op layout, stats and simulation event order.
+	return not is_coop and not tutorial_mode
+
+
+func _opening_map_tip() -> String:
+	match map_id:
+		"outskirts":
+			return "先绕看板把追兵聚拢，再踩粉圈叫空袭。跑出圈外的追兵炸不到。"
+		"lab":
+			return "把怪带到青圈再踩反应堆，冻住身边追兵，趁超频收割。"
+		_:
+			return "从两侧货柜间引怪，踩蓝圈启动扫射。红桶可瞄准点爆。"
+
+
+func _build_opening_props() -> void:
+	# Authored near-spawn props teach the same geometry that the outer map uses.
+	# Leave two escape routes and a clear path between spawn and the first device.
+	match map_id:
+		"warehouse":
+			for side: float in [-1.0, 1.0]:
+				_add_map_obstacle(side * 7.0, -5.2, 1.75, 2.4, 2.75, "shipping_container")
+				_spawn_sector_crate("explosive_barrel", Vector2(side * 3.25, -8.0), 95.0)
+		"outskirts":
+			for side: float in [-1.0, 1.0]:
+				_add_map_obstacle(5.5, side * 5.4, 1.25, 1.65, 2.65, "holo_billboard")
+			_spawn_sector_crate("supply_crate", Vector2(12.0, 6.6), 90.0)
+			_spawn_sector_crate("explosive_barrel", Vector2(12.0, -6.5), 95.0)
+		"lab":
+			for side: float in [-1.0, 1.0]:
+				_add_map_obstacle(-5.5, side * 6.0, 1.5, 1.6, 2.55, "cryo_vat")
+				_spawn_sector_crate("cryo_canister", Vector2(-10.2, side * 4.8), 105.0)
 
 
 func _build_map_layout() -> void:
@@ -287,7 +329,18 @@ func _build_map_layout() -> void:
 		})
 
 	var dev_color: Color = GameCatalog.MAPS[map_id]["accent"]
-	for dev_pos in [Vector2(-19.0, -17.0), Vector2(19.0, 17.0)]:
+	var dev_points: Array[Vector2] = [Vector2(-19.0, -17.0), Vector2(19.0, 17.0)]
+	if _uses_tactical_curve():
+		match map_id:
+			"outskirts":
+				dev_points = [Vector2(11.5, 0.0), Vector2(-19.0, 17.0)]
+			"lab":
+				dev_points = [Vector2(-11.5, 0.0), Vector2(19.0, 17.0)]
+			_:
+				dev_points = [Vector2(0.0, -11.5), Vector2(19.0, 17.0)]
+	for dev_i in range(dev_points.size()):
+		var dev_pos: Vector2 = dev_points[dev_i]
+		var opening_device: bool = _uses_tactical_curve() and dev_i == 0
 		zones.append({
 			"id": _alloc_id(),
 			"kind": "map_device",
@@ -295,9 +348,9 @@ func _build_map_layout() -> void:
 			"x": dev_pos.x, "z": dev_pos.y, "radius": 3.2,
 			"angle": 0.0, "arc": TAU, "length": 26.0, "width": 2.2,
 			"timer": 0.0, "duration": 40.0, "tick_timer": 0.0,
-			"progress": 0.65,
+			"progress": (1.0 if opening_device else 0.48) if _uses_tactical_curve() else 0.65,
 			"damage": 0.0, "evolved": false,
-			"color": dev_color,
+			"color": dev_color, "opening_device": opening_device,
 		})
 
 	for shrine_pt in [Vector2(0.0, -22.0), Vector2(-34.0, 28.0), Vector2(34.0, -28.0)]:
@@ -463,6 +516,10 @@ func _init_players(roster: Array[Dictionary]) -> void:
 			"anim_time": 0.0,
 			"hurt_flash": 0.0,
 		}
+		if _uses_tactical_curve():
+			p["opening_device_uses"] = 0
+			p["map_device_uses"] = 0
+			p["map_device_kills"] = 0
 		recompute_player_stats(p, true)
 		players.append(p)
 
@@ -620,6 +677,16 @@ func get_active_objective() -> Dictionary:
 			"detail": "%.1f 秒 · 限时清怪，赢全队加速和磁吸。" % _rush_timer,
 			"progress": float(defeated) / float(_rush_target),
 		}
+
+	if _uses_tactical_curve() and not boss_spawned and elapsed_time < OPENING_TACTIC_WINDOW:
+		for z in zones:
+			if bool(z.get("opening_device", false)) and float(z["progress"]) >= 1.0:
+				return {
+					"kind": "opening_tactic",
+					"title": "突围机关 · " + str(GameCatalog.MAPS[map_id]["subtitle"]).get_slice(" · ", 1),
+					"detail": _opening_map_tip(), "progress": 1.0,
+					"has_target": true, "target_x": float(z["x"]), "target_z": float(z["z"]),
+				}
 
 	for z in zones:
 		if z["kind"] == "yuumi_zone":
@@ -847,8 +914,28 @@ func recompute_player_stats(player: Dictionary, refill_hp: bool = false) -> void
 				duration_mul += 0.20
 				damage_mul -= 0.10
 
-	# A short launch boost gives every hero time to build a deck. Fade smoothly; no level-up penalty.
-	if not tutorial_mode and not boss_spawned and elapsed_time < 30.0:
+	# Solo growth is earned, not an automatic launch buff: assembled weapons
+	# reinforce the full build. Lv4+ slots count, and an evolution counts twice.
+	if _uses_tactical_curve():
+		var resonance: int = 0
+		for slot: Dictionary in player["weapons"]:
+			if int(slot["level"]) >= 4:
+				resonance += 2 if bool(slot["evolved"]) else 1
+		resonance = mini(7, resonance)
+		var before: int = int(player.get("arsenal_resonance", 0))
+		player["arsenal_resonance"] = resonance
+		if before < 3 and resonance >= 3:
+			fx_queue.append({
+				"type": "banner", "text": "三层共鸣 · 武库成形",
+				"subtext": "从现在起，击破敌人能叠加短时糖盾。连续输出就能守住阵地。",
+				"tone": "evolve",
+			})
+			fx_queue.append({"type": "sfx", "sound": "evolve"})
+		damage_mul += float(resonance) * 0.045
+		ability_haste += float(resonance) * 4.0
+		area_mul += float(resonance) * 0.047
+		pickup_radius += float(resonance) * 0.29
+	elif not tutorial_mode and not boss_spawned and elapsed_time < 30.0:
 		var launch: float = 1.0 - smoothstep(8.0, 30.0, elapsed_time)
 		damage_mul += 0.35 * launch
 		ability_haste += 35.0 * launch
@@ -998,21 +1085,27 @@ func _update_milestone_events(dt: float) -> void:
 	if _airstrike_burst_left > 0:
 		_airstrike_burst_timer -= dt
 		if _airstrike_burst_timer <= 0.0:
-			_airstrike_burst_timer = 0.28
 			_airstrike_burst_left -= 1
-			var anchor: Dictionary = _first_alive_player()
-			var bx: float = float(anchor["x"]) + rng.randf_range(-12.0, 12.0)
-			var bz: float = float(anchor["z"]) + rng.randf_range(-12.0, 12.0)
-			fx_queue.append({"type": "ring_pulse", "x": bx, "z": bz, "radius": 4.5, "color": Color("#ff4fd8"), "duration": 0.35})
-			fx_queue.append({"type": "sfx", "sound": "explosion"})
-			for ei in range(enemies.size() - 1, -1, -1):
-				if ei >= enemies.size():
-					continue
-				var e: Dictionary = enemies[ei]
-				if hypot_xz(float(e["x"]) - bx, float(e["z"]) - bz) <= 4.5 + float(e["radius"]):
-					_damage_enemy(e, 340.0 * float(anchor["stats"]["damage_mul"]), anchor, {}, true)
+			if _uses_tactical_curve():
+				_airstrike_burst_timer = 0.38
+				_bombard_tactical_area()
+			else:
+				_airstrike_burst_timer = 0.28
+				var anchor: Dictionary = _first_alive_player()
+				var bx: float = float(anchor["x"]) + rng.randf_range(-12.0, 12.0)
+				var bz: float = float(anchor["z"]) + rng.randf_range(-12.0, 12.0)
+				fx_queue.append({"type": "ring_pulse", "x": bx, "z": bz, "radius": 4.5, "color": Color("#ff4fd8"), "duration": 0.35})
+				fx_queue.append({"type": "sfx", "sound": "explosion"})
+				for ei in range(enemies.size() - 1, -1, -1):
+					if ei >= enemies.size():
+						continue
+					var e: Dictionary = enemies[ei]
+					if hypot_xz(float(e["x"]) - bx, float(e["z"]) - bz) <= 4.5 + float(e["radius"]):
+						_damage_enemy(e, 340.0 * float(anchor["stats"]["damage_mul"]), anchor, {}, true)
 
 	if not boss_spawned:
+		if _uses_tactical_curve():
+			_update_opening_formations()
 		_update_sugar_rush(dt, cscale)
 
 	# Encirclement wave.
@@ -1080,6 +1173,9 @@ func _update_milestone_events(dt: float) -> void:
 		return
 
 	var spawn_interval: float = lerpf(0.84, 0.30, prog) / float(cscale["spawn_rate_mul"])
+	if _uses_tactical_curve() and elapsed_time < OPENING_TACTIC_WINDOW:
+		# Authored pressure arrives in pockets, with time to bait between them.
+		spawn_interval *= lerpf(1.42, 1.0, smoothstep(12.0, OPENING_TACTIC_WINDOW, elapsed_time))
 	var max_enemies: int = int(cscale["max_enemies"])
 
 	_spawn_accum += dt
@@ -1091,12 +1187,13 @@ func _update_milestone_events(dt: float) -> void:
 			var kind: String = "swarmling"
 			var pack_size: int = rng.randi_range(3, 5) if prog > 0.50 else rng.randi_range(2, 4)
 
-			if prog >= 0.03 and roll < 0.38:
+			var allow_exclusive: bool = prog >= 0.03 and (not _uses_tactical_curve() or elapsed_time >= 12.0)
+			if allow_exclusive and roll < 0.38:
 				var exclusive: Array = GameCatalog.MAPS[map_id]["exclusive_mobs"]
 				kind = str(exclusive[0] if roll < 0.19 else exclusive[1])
 				pack_size = 2
 			else:
-				if prog >= 0.03:
+				if allow_exclusive:
 					roll = (roll - 0.38) / 0.62
 				if prog > 0.14 and roll < (0.16 + lab_bonus):
 					kind = "baneling"
@@ -1117,8 +1214,65 @@ func _update_milestone_events(dt: float) -> void:
 			_spawn_enemy_cluster(kind, pack_size, rng.randf_range(15.0, 20.5))
 
 
+func _update_opening_formations() -> void:
+	if _opening_formation >= OPENING_FORMATION_TIMES.size():
+		return
+	var due: float = OPENING_FORMATION_TIMES[_opening_formation]
+	if elapsed_time < due or due >= target_boss_time - 5.0:
+		return
+	var beat: int = _opening_formation
+	_opening_formation += 1
+	var lead: Dictionary = _first_alive_player()
+	var origin := Vector2(float(lead["x"]), float(lead["z"]))
+	var corridor := Vector2.UP
+	for z in zones:
+		if bool(z.get("opening_device", false)):
+			corridor = origin.direction_to(Vector2(float(z["x"]), float(z["z"])))
+			break
+	if corridor.is_zero_approx():
+		corridor = Vector2.UP
+	var heavy: String
+	var hunter: String
+	match map_id:
+		"outskirts":
+			heavy = "coin_snatcher"
+			hunter = "neon_stalker"
+		"lab":
+			heavy = "split_ooze"
+			hunter = "abyss_hopper"
+		_:
+			heavy = "cargo_bulldozer"
+			hunter = "mortar_crab"
+	for side: float in [-1.0, 1.0]:
+		# Approach from both flanks, but leave the path to the marked device open.
+		var dir: Vector2 = corridor.rotated(side * (1.77 + float(beat) * 0.22))
+		var center: Vector2 = _safe_spawn_point(origin + dir * (12.4 + float(beat) * 0.7), 1.6)
+		if center.distance_to(origin) < 9.0:
+			center = _find_open_point_near(origin.x, origin.y, 12.4, 15.8)
+		fx_queue.append({"type": "ring_pulse", "x": center.x, "z": center.y, "radius": 2.8, "color": Color("#ff8998"), "duration": 0.75})
+		for slot in range(5 + beat):
+			var kind: String = "swarmling"
+			if slot == 0:
+				kind = heavy
+			elif slot == 1 and (side > 0.0 or beat > 0):
+				kind = hunter
+			elif slot == 4 and beat > 0:
+				kind = "shellback"
+			var point: Vector2 = center + dir.orthogonal() * (float(slot % 3) - 1.0) * 1.52 + dir * float(slot / 3) * 1.9
+			var e: Dictionary = _spawn_enemy_at(kind, point.x, point.y)
+			if kind == hunter:
+				# Enough time to get clear of the wave spawn cue, then show the proper attack telegraph.
+				e["attack_timer"] = 0.75 + (0.45 if side < 0.0 else 0.0)
+	if beat == 0:
+		fx_queue.append({"type": "banner", "text": "两翼合围 · 别站在原地", "subtext": _opening_map_tip(), "tone": "warning"})
+	elif beat == 1:
+		fx_queue.append({"type": "banner", "text": "重装追兵 · 用机关开路", "subtext": "躲过第一轮红色预警，再绕回灯亮的机关。", "tone": "warning"})
+	else:
+		fx_queue.append({"type": "banner", "text": "交叉追击 · 收集星糖", "subtext": "绕回已清理的路线拾取经验，让第二件武器成形。", "tone": "warning"})
+
+
 func _update_sugar_rush(dt: float, cscale: Dictionary) -> void:
-	var due: float = 14.0 + 64.0 * float(_rush_index)
+	var due: float = (34.0 if _uses_tactical_curve() else 14.0) + 64.0 * float(_rush_index)
 	if elapsed_time >= due and due + RUSH_DURATION < target_boss_time:
 		_rush_index += 1
 		var progress: float = elapsed_time / target_boss_time
@@ -1456,6 +1610,8 @@ func spawn_final_boss() -> void:
 	enemies.clear()
 	_trial_wave_timer = 0.0
 	_rush_timer = 0.0
+	if _uses_tactical_curve():
+		_airstrike_burst_left = 0
 	for i in range(projectiles.size() - 1, -1, -1):
 		if str(projectiles[i]["owner_id"]) == "enemy":
 			projectiles.remove_at(i)
@@ -3602,14 +3758,18 @@ func _update_zones(dt: float) -> void:
 				z["tick_timer"] = float(z["tick_timer"]) - dt
 				if float(z["tick_timer"]) <= 0.0:
 					z["tick_timer"] = 0.14
-					var p0: Dictionary = _first_alive_player()
+					var tactical: bool = _uses_tactical_curve()
+					var p0: Dictionary = get_player(str(z["activator_id"])) if tactical and z.has("activator_id") else _first_alive_player()
 					var b_ang: float = float(z["angle"])
 					for ei in range(enemies.size() - 1, -1, -1):
 						if ei >= enemies.size():
 							continue
 						var e: Dictionary = enemies[ei]
 						if _point_near_segment(float(e["x"]), float(e["z"]), float(z["x"]), float(z["z"]), float(z["x"]) + cos(b_ang) * 26.0, float(z["z"]) + sin(b_ang) * 26.0, 1.7 + float(e["radius"])):
-							_damage_enemy(e, 220.0 * float(p0["stats"]["damage_mul"]), p0, {}, true)
+							if tactical:
+								_damage_with_facility(e, 315.0, p0)
+							else:
+								_damage_enemy(e, 220.0 * float(p0["stats"]["damage_mul"]), p0, {}, true)
 				continue
 
 			if float(z["progress"]) < 1.0:
@@ -3896,7 +4056,7 @@ func _update_zones(dt: float) -> void:
 					var c_ring: Color = Color(z["color"])
 					fx_queue.append({"type": "ring_pulse", "x": float(z["x"]), "z": float(z["z"]), "radius": float(z["radius"]), "color": c_ring, "duration": 0.32})
 					for p in players:
-						if not bool(p["dead"]) and float(p["y"]) <= 0.90 and hypot_xz(float(p["x"]) - float(z["x"]), float(p["z"]) - float(z["z"])) <= float(z["radius"]) + float(p["radius"]):
+						if float(z["damage"]) > 0.0 and not bool(p["dead"]) and float(p["y"]) <= 0.90 and hypot_xz(float(p["x"]) - float(z["x"]), float(p["z"]) - float(z["z"])) <= float(z["radius"]) + float(p["radius"]):
 							_damage_player(p, float(z["damage"]))
 					zones.remove_at(i)
 					continue
@@ -3998,9 +4158,12 @@ func _spin_gamble_slot(z: Dictionary, p: Dictionary) -> void:
 		fx_queue.append({"type": "sfx", "sound": "explosion"})
 
 
-func _activate_map_super_device(z: Dictionary, _activator: Dictionary) -> void:
+func _activate_map_super_device(z: Dictionary, activator: Dictionary) -> void:
 	var gimmick: String = str(GameCatalog.MAPS[map_id]["gimmick"])
 	fx_queue.append({"type": "sfx", "sound": "evolve"})
+	if _uses_tactical_curve():
+		_activate_tactical_device(z, activator, gimmick)
+		return
 
 	match gimmick:
 		"orbital_laser":
@@ -4015,6 +4178,81 @@ func _activate_map_super_device(z: Dictionary, _activator: Dictionary) -> void:
 		"thermal_reactor":
 			reactor_buff_timer = 10.0
 			fx_queue.append({"type": "banner", "text": "⚛️ 反应堆超频（10秒 +45 急速 & +24% 范围）！", "subtext": "", "tone": "evolve"})
+
+
+func _activate_tactical_device(z: Dictionary, activator: Dictionary, gimmick: String) -> void:
+	var at := Vector2(float(z["x"]), float(z["z"]))
+	var pid: String = str(activator["id"])
+	activator["map_device_uses"] = int(activator["map_device_uses"]) + 1
+	if bool(z.get("opening_device", false)) and elapsed_time < OPENING_TACTIC_WINDOW:
+		activator["opening_device_uses"] = int(activator["opening_device_uses"]) + 1
+	z["activator_id"] = pid
+	match gimmick:
+		"orbital_laser":
+			var nearest: Dictionary = _find_nearest_enemy(at.x, at.y, 24.0, false)
+			if not nearest.is_empty():
+				z["angle"] = atan2(float(nearest["z"]) - at.y, float(nearest["x"]) - at.x)
+			z["timer"] = 5.5
+			z["tick_timer"] = 0.0
+			fx_queue.append({"type": "banner", "facility": true, "text": "扫射塔 · 持续 5.5 秒", "subtext": "别站在塔下，沿货柜绕半圈，把追兵送进光束。", "tone": "evolve"})
+		"bounty_airstrike":
+			_airstrike_origin = at
+			_airstrike_owner_id = pid
+			_airstrike_burst_left = 6
+			_airstrike_burst_timer = 0.24
+			fx_queue.append({"type": "ring_pulse", "x": at.x, "z": at.y, "radius": 11.5, "color": Color("#ff8db7"), "duration": 2.3})
+			fx_queue.append({"type": "banner", "facility": true, "text": "赏金空袭 · 炸掉聚拢的怪群", "subtext": "炮火锁定粉圈附近的怪群，对你无伤害。", "tone": "evolve"})
+			# Keep the early activation a clean escape tool; later use can still spawn a bounty.
+			if elapsed_time >= OPENING_TACTIC_WINDOW:
+				_spawn_enemy_around_players("loot_beetle", 14.0)
+		"thermal_reactor":
+			var radius: float = 10.5
+			reactor_buff_timer = maxf(reactor_buff_timer, 10.0)
+			fx_queue.append({"type": "ring_pulse", "x": at.x, "z": at.y, "radius": radius, "color": Color("#78fae6"), "duration": 0.6})
+			fx_queue.append({"type": "sfx", "sound": "freeze"})
+			for ei in range(enemies.size() - 1, -1, -1):
+				if ei >= enemies.size():
+					continue
+				var enemy: Dictionary = enemies[ei]
+				if hypot_xz(float(enemy["x"]) - at.x, float(enemy["z"]) - at.y) <= radius + float(enemy["radius"]):
+					enemy["freeze_timer"] = maxf(float(enemy["freeze_timer"]), 2.6)
+					_damage_with_facility(enemy, 210.0, activator)
+			fx_queue.append({"type": "banner", "facility": true, "text": "反应堆 · 先冻结，再超频", "subtext": "近处的追兵被冻结 2.6 秒；趁 10 秒强化清路。", "tone": "evolve"})
+
+
+func _bombard_tactical_area() -> void:
+	if boss_arena_active:
+		return
+	var owner: Dictionary = get_player(_airstrike_owner_id)
+	var nearest: Dictionary = _find_nearest_enemy(_airstrike_origin.x, _airstrike_origin.y, 11.5, false)
+	var impact: Vector2 = _airstrike_origin
+	if not nearest.is_empty():
+		impact = Vector2(float(nearest["x"]), float(nearest["z"]))
+	fx_queue.append({"type": "ring_pulse", "x": impact.x, "z": impact.y, "radius": 4.5, "color": Color("#ff4fd8"), "duration": 0.34})
+	fx_queue.append({"type": "sfx", "sound": "explosion"})
+	for ei in range(enemies.size() - 1, -1, -1):
+		if ei >= enemies.size():
+			continue
+		var enemy: Dictionary = enemies[ei]
+		var pos := Vector2(float(enemy["x"]), float(enemy["z"]))
+		if pos.distance_to(_airstrike_origin) <= 11.5 + float(enemy["radius"]) and pos.distance_to(impact) <= 4.5 + float(enemy["radius"]):
+			_damage_with_facility(enemy, 425.0, owner)
+
+
+func _damage_with_facility(enemy: Dictionary, power: float, owner: Dictionary) -> void:
+	if float(enemy["hp"]) <= 0.0:
+		return
+	_damage_enemy(enemy, power * float(owner["stats"]["damage_mul"]), owner, {}, true)
+	if float(enemy["hp"]) > 0.0:
+		return
+	owner["map_device_kills"] = int(owner["map_device_kills"]) + 1
+	# Good positioning should pay now, not force you back through the next wave.
+	var pos := Vector2(float(enemy["x"]), float(enemy["z"]))
+	if hypot_xz(float(owner["x"]) - pos.x, float(owner["z"]) - pos.y) <= 12.0:
+		for i in range(pickups.size() - 1, maxi(-1, pickups.size() - 7), -1):
+			var pickup: Dictionary = pickups[i]
+			if str(pickup["kind"]).begins_with("exp_") and hypot_xz(float(pickup["x"]) - pos.x, float(pickup["z"]) - pos.y) <= 1.05:
+				pickup["magnet_player_id"] = str(owner["id"])
 
 
 func _update_enemies(dt: float) -> void:
@@ -4432,7 +4670,8 @@ func _damage_player(p: Dictionary, raw_dmg: float, bypass_armor: bool = false) -
 	if not bypass_armor and not tutorial_mode:
 		incoming *= 0.72
 		if not boss_spawned:
-			incoming *= lerpf(0.52, 1.0, smoothstep(4.0, 50.0, elapsed_time))
+			var opening_mitigation: float = 0.81 if _uses_tactical_curve() else 0.52
+			incoming *= lerpf(opening_mitigation, 1.0, smoothstep(4.0, 50.0, elapsed_time))
 	var remaining: float = maxf(10.0, roundf(incoming))
 
 	if float(p["shield"]) > 0.0:
@@ -4606,6 +4845,12 @@ func _record_combo(player: Dictionary) -> void:
 	player["combo_count"] = streak
 	player["combo_timer"] = COMBO_WINDOW
 	player["best_combo"] = maxi(streak, int(player["best_combo"]))
+	var resonance: int = int(player.get("arsenal_resonance", 0))
+	if resonance >= 3:
+		# Build sustain is fuelled by kills, not time. It falls away quickly when
+		# the horde is gone, so cannot trivialize the isolated final boss.
+		var shield_part: float = minf(0.042, float(resonance) * 0.012)
+		_grant_shield(player, float(player["stats"]["max_hp"]) * shield_part, 1.35)
 	if streak % 10 != 0:
 		return
 
@@ -5012,7 +5257,7 @@ func _handle_access_card(player: Dictionary) -> void:
 				"gain_text": gain_text,
 				"desc": str(wdef["evolved_desc"]),
 				"color": Color("#ff9f1c"),
-				"badge": "★ 6级超武",
+				"badge": "★ 6级超武 · 双份共鸣" if _uses_tactical_curve() else "★ 6级超武",
 				"synergy": "",
 			})
 		p_modals.push_front({
@@ -5192,7 +5437,7 @@ func _open_level_up_modal(player: Dictionary, push_to_front: bool = false) -> vo
 				"gain_text": _format_weapon_upgrade_gain(player, wid, lvl, to_lvl),
 				"desc": str(wdef["desc"]),
 				"color": Color("#c77dff") if jump_two else wdef["color"],
-				"badge": "⚡ 暴击连升+2!" if jump_two else ("⬆️ 升满5级!" if to_lvl >= 5 else "⬆️ 武器升级"),
+				"badge": "⚡ 暴击连升+2!" if jump_two else ("⬆️ 升满5级!" if to_lvl >= 5 else ("武器共鸣" if _uses_tactical_curve() and lvl == 3 else "⬆️ 武器升级")),
 				"synergy": ("✅ 超武已配齐【%s】（满5级捡金卡进化）" % str(pdef["short_name"])) if has_p else ("🔗 超武需配对：【%s】" % str(pdef["short_name"])),
 			})
 
@@ -5474,7 +5719,7 @@ func apply_modal_choice(choice_index: int, player_id: String = "") -> void:
 				fx_queue.append({
 					"type": "banner",
 					"text": ("★ 【%s】超武觉醒：【%s】！" % [str(player["name"]), str(wdef["evolved_name"])]) if players.size() > 1 else ("★ 超武觉醒：【%s】！" % str(wdef["evolved_name"])),
-					"subtext": str(wdef["evolved_desc"]),
+					"subtext": (str(wdef["evolved_desc"]) + " · 全武器共鸣上升" if _uses_tactical_curve() else str(wdef["evolved_desc"])),
 					"tone": "evolve",
 				})
 				fx_queue.append({"type": "ring_pulse", "x": float(player["x"]), "z": float(player["z"]), "radius": 6.2, "color": wdef["color"], "duration": 0.55})
@@ -5698,7 +5943,8 @@ func _spawn_enemy_at(kind: String, px: float, pz: float) -> Dictionary:
 	# A solo starter should pop early bugs in 1-2 hits; later packs test the whole deck.
 	var t_scale: float = 1.0 + prog * 2.0 + prog * prog * 4.5
 	if not tutorial_mode:
-		t_scale *= lerpf(0.38, 0.90, smoothstep(5.0, 60.0, elapsed_time))
+		var intro_hp: float = 0.60 if _uses_tactical_curve() else 0.38
+		t_scale *= lerpf(intro_hp, 0.90, smoothstep(5.0, 60.0, elapsed_time))
 		if kind in ["elite_bruiser", "gate_loader_mech", "syndicate_enforcer", "mutant_matriarch"]:
 			t_scale *= 0.72
 	var cscale: Dictionary = get_coop_scaling()
@@ -6323,7 +6569,12 @@ func _try_stalker_blink(e: Dictionary, player: Dictionary, origin: Vector2, targ
 	e["vz"] = 0.0
 	e["attack_timer"] = 4.0
 	e["boss_state"] = "blink_windup"
-	e["boss_state_timer"] = 0.35
+	var windup: float = 0.65 if _uses_tactical_curve() else 0.35
+	e["boss_state_timer"] = windup
+	if _uses_tactical_curve():
+		# Let the enemy resolve the actual strike, so killing/interrupting it
+		# before the marker closes remains a valid answer. No duplicate damage.
+		_spawn_enemy_hazard("boss_circle", landing, 3.0, windup, 0.0, Color("#ff527e"))
 	e["blink_target"] = str(player["id"])
 	return true
 

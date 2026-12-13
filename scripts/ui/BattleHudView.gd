@@ -108,6 +108,8 @@ var _reroll_btn: Button
 var _banner_life := 0.0
 var _banner_priority := 0
 var _banner_star: CardIconView
+var _visual_mode: int = 1
+var _radar_accum: float = 0.0
 
 
 func _ready() -> void:
@@ -490,6 +492,11 @@ func show_banner(ev: Dictionary) -> void:
 	_banner_panel.show()
 
 
+func set_visual_mode(mode: int) -> void:
+	_visual_mode = mode
+	_radar_accum = 1.0
+
+
 func update_hud(world: SimWorld, local_pid: String, is_paused: bool, dt: float) -> void:
 	var p: Dictionary = world.get_player(local_pid)
 	var modals := world.get_player_modals(local_pid)
@@ -499,7 +506,10 @@ func update_hud(world: SimWorld, local_pid: String, is_paused: bool, dt: float) 
 		_banner_panel.modulate.a = minf(_banner_timer / 0.30, 1.0)
 	var objective: Dictionary = world.get_active_objective()
 	_banner_panel.visible = _banner_timer > 0 and not deciding and not is_paused and world.outcome == "playing"
-	radar.update_radar(world, local_pid, objective)
+	_radar_accum += dt
+	if radar.world_ref != world or _radar_accum >= (0.095 if _visual_mode == 0 else 0.049):
+		_radar_accum = 0.0
+		radar.update_radar(world, local_pid, objective)
 	_update_clock(world, p)
 	_update_squad(world)
 	_update_objective(world, objective)
@@ -593,13 +603,20 @@ func _update_objective(world: SimWorld, obj: Dictionary) -> void:
 	var kind := str(obj["kind"])
 	if kind != _objective_kind:
 		_objective_kind = kind
-		var color: Color = {"boss": PINK, "pillar_urgent": Color("#ff7594"), "yuumi": SKY, "belveth": LILAC}.get(kind, GOLD)
+		var color: Color = {"boss": PINK, "pillar_urgent": Color("#ff7594"), "yuumi": SKY, "belveth": LILAC, "opening_tactic": MINT}.get(kind, GOLD)
 		(_obj_panel.get_theme_stylebox("panel") as StyleBoxFlat).border_color = color
 		(_obj_bar.get_theme_stylebox("fill") as StyleBoxFlat).bg_color = color
 		_obj_title.add_theme_color_override("font_color", color)
 		_obj_bar.custom_minimum_size.y = 13 if kind in ["boss", "pillar_urgent"] else 8
 	_obj_title.text = _plain(str(obj["title"]))
 	_obj_detail.text = _plain(str(obj["detail"]))
+	if kind == "opening_tactic" and bool(obj.get("has_target", false)):
+		var player := world.get_player(NetworkManager.local_player_id)
+		var target := Vector2(float(obj["target_x"]), float(obj["target_z"]))
+		var gap := target - Vector2(float(player["x"]), float(player["z"]))
+		var compass := _tactic_direction(gap)
+		if not compass.is_empty():
+			_obj_title.text += "  ·  " + compass
 	_obj_bar.value = float(obj["progress"])
 	if kind == "boss":
 		_obj_detail.text += "  ·  %d%%" % ceili(_obj_bar.value * 100.0)
@@ -607,6 +624,15 @@ func _update_objective(world: SimWorld, obj: Dictionary) -> void:
 	elif kind == "pillar_urgent":
 		# A second large banner here would cover the boss and its telegraphs.
 		_banner_panel.hide()
+
+
+func _tactic_direction(gap: Vector2) -> String:
+	if gap.length() < 2.0:
+		return "机关脚下"
+	# The arena camera looks down from positive Z; map north stays visually up.
+	var directions := ["东", "东南", "南", "西南", "西", "西北", "北", "东北"]
+	var i := posmod(roundi(gap.angle() / (PI / 4.0)), directions.size())
+	return "%s %d米" % [directions[i], roundi(gap.length())]
 
 
 ## Mirror the current telegraph, not a timed announcement. The cue then
@@ -772,7 +798,11 @@ func _sync_loadout_slots(p: Dictionary) -> void:
 		_set_slot(true, i, wid, caption, hint, color, evolved)
 	_weapon_title.text = "武器   %d / %d" % [weapons.size(), SimWorld.MAX_WEAPON_SLOTS]
 	if ready > 0:
-		_weapon_title.text += "    ·    拾取金卡可进化 %d 件" % ready
+		_weapon_title.text += "  ·  金卡进化 %d 件" % ready
+	var resonance := int(p.get("arsenal_resonance", 0))
+	if resonance > 0:
+		_weapon_title.text += "  ·  共鸣 %d/7" % resonance
+	_weapon_title.tooltip_text = "4 级武器 +1 共鸣，进化武器 +2。共鸣提升全套武器的伤害、范围、急速和拾取。" if resonance > 0 else ""
 	for i in range(SimWorld.MAX_PASSIVE_SLOTS):
 		if i >= passives.size():
 			_set_slot(false, i, "", "", "", MUTED)
@@ -1050,6 +1080,12 @@ func _render_result_menu(world: SimWorld, player: Dictionary) -> void:
 	_result_stat(stats, "最高连击", str(player.get("best_combo", 0)), PINK)
 	_result_stat(stats, "局外金币", "+%d" % world.get_settlement_gold(player), GOLD)
 	var note := MetaProgression.get_run_stamp_summary()
+	if not world.is_coop:
+		var device_uses := int(player.get("map_device_uses", 0))
+		var device_kills := int(player.get("map_device_kills", 0))
+		var resonance := int(player.get("arsenal_resonance", 0))
+		var route_note := "机关启动 %d 次   ·   机关击破 %d   ·   武器共鸣 %d/7" % [device_uses, device_kills, resonance]
+		_label(_result_box, route_note, 15, MINT, true).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var bonus := float(world.get_coop_scaling()["gold_bonus_mul"])
 	if bonus > 1.0:
 		note = "已含联机加成 %d%%     " % roundi((bonus - 1.0) * 100.0) + note

@@ -17,9 +17,28 @@ const PICKUP_HEIGHTS := {
 	"exp_large": 0.76, "exp_medium": 0.56, "exp_small": 0.40,
 }
 const ARENA_GROUND: Shader = preload("res://scripts/render/ArenaGround.gdshader")
+const FLAT_GROUND: Shader = preload("res://scripts/render/ArenaGroundLite.gdshader")
+const CULL_PADDING: float = 8.0
+
+var _visual_quality: int = 0 if OS.has_feature("web") else 2
+var _view_bounds: Rect2
+var _ground_planes: Array[MeshInstance3D] = []
+var _ambient_lamps: Array[OmniLight3D] = []
+var _small_hp_mesh: QuadMesh
+var _elite_hp_mesh: QuadMesh
+var _small_hp_back_mesh: QuadMesh
+var _elite_hp_back_mesh: QuadMesh
+var _small_hp_mat: StandardMaterial3D
+var _elite_hp_mat: StandardMaterial3D
+var _hp_back_mat: StandardMaterial3D
+var _ring_directions: Dictionary = {}
+var _zones_dirty: bool = true
+var _north_gate_state: float = -1.0
+var _east_gate_state: float = -1.0
 var _main_light: DirectionalLight3D
 var _rim_light: DirectionalLight3D
 var _ground_shader_mat: ShaderMaterial
+var _ground_lite_mat: ShaderMaterial
 var _arena_style: int = 0
 var _current_map_id: String = "warehouse"
 
@@ -49,6 +68,7 @@ var _aim_arrow: MeshInstance3D
 
 var _transient_fx: Array[Dictionary] = []
 var _floating_labels: Array[Dictionary] = []
+var _label_pool: Array[Label] = []
 
 var _cam_focus: Vector2 = Vector2.ZERO
 var _shake_timer: float = 0.0
@@ -89,6 +109,51 @@ func _ready() -> void:
 	_setup_environment_and_lights()
 	_setup_camera()
 	_setup_dynamic_meshes()
+	set_visual_quality(_visual_quality)
+	# The lobby is 2D, including after a match returns here.
+	get_viewport().disable_3d = true
+
+
+func set_visual_quality(mode: int) -> void:
+	_visual_quality = clampi(mode, 0, 2)
+	var detailed: bool = _visual_quality == 2
+	var eco: bool = _visual_quality == 0
+	if world_env == null:
+		return
+	_main_light.shadow_enabled = detailed
+	_rim_light.visible = not eco
+	world_env.environment.glow_enabled = detailed
+	world_env.environment.fog_enabled = not eco
+	for lamp in _ambient_lamps:
+		lamp.visible = not eco
+	for plane in _ground_planes:
+		plane.material_override = _ground_lite_mat if eco else _ground_shader_mat
+	_zones_dirty = true
+
+
+func _update_view_bounds() -> void:
+	# Ground projection of the viewport corners + margin for sprite height,
+	# interpolation, and wide projectiles. This never drops simulation entities.
+	var rect: Rect2 = get_viewport().get_visible_rect()
+	var bounds := Rect2(screen_to_ground(rect.position), Vector2.ZERO)
+	bounds = bounds.expand(screen_to_ground(Vector2(rect.end.x, rect.position.y)))
+	bounds = bounds.expand(screen_to_ground(Vector2(rect.position.x, rect.end.y)))
+	bounds = bounds.expand(screen_to_ground(rect.end))
+	_view_bounds = bounds.grow(CULL_PADDING * _zoom)
+
+
+func _visible_world_xz(point: Vector2, extra: float = 0.0) -> bool:
+	# Empty bounds during startup / before the first frame are not a cull.
+	return not _view_bounds.has_area() or _view_bounds.grow(extra).has_point(point)
+
+
+func _make_torus(inner: float, outer: float, rings: int = 16) -> TorusMesh:
+	var mesh := TorusMesh.new()
+	mesh.inner_radius = inner
+	mesh.outer_radius = outer
+	mesh.rings = rings
+	mesh.ring_segments = 6
+	return mesh
 
 
 func _init_shared_resources() -> void:
@@ -101,8 +166,8 @@ func _init_shared_resources() -> void:
 	_sphere_mesh = SphereMesh.new()
 	_sphere_mesh.radius = 1.0
 	_sphere_mesh.height = 2.0
-	_sphere_mesh.radial_segments = 12
-	_sphere_mesh.rings = 6
+	_sphere_mesh.radial_segments = 10
+	_sphere_mesh.rings = 4
 
 	_box_mesh = BoxMesh.new()
 	_box_mesh.size = Vector3.ONE
@@ -137,11 +202,25 @@ func _init_shared_resources() -> void:
 	_mob_cannon_mesh.height = 1.0
 	_mob_cannon_mesh.radial_segments = 10
 
-	_mob_base_ring_mesh = TorusMesh.new()
-	_mob_base_ring_mesh.inner_radius = 0.89
-	_mob_base_ring_mesh.outer_radius = 1.0
-	_mob_base_ring_mesh.rings = 16
-	_mob_base_ring_mesh.ring_segments = 6
+	_mob_base_ring_mesh = _make_torus(0.89, 1.0)
+
+	_small_hp_mesh = QuadMesh.new()
+	_small_hp_mesh.size = Vector2(1.20, 0.12)
+	_elite_hp_mesh = QuadMesh.new()
+	_elite_hp_mesh.size = Vector2(2.40, 0.20)
+	_small_hp_back_mesh = QuadMesh.new()
+	_small_hp_back_mesh.size = _small_hp_mesh.size + Vector2(0.08, 0.05)
+	_elite_hp_back_mesh = QuadMesh.new()
+	_elite_hp_back_mesh.size = _elite_hp_mesh.size + Vector2(0.08, 0.05)
+	_small_hp_mat = _make_hp_material(Color("#ff3b6b"))
+	_elite_hp_mat = _make_hp_material(Color("#ffbe0b"))
+	_hp_back_mat = _make_hp_material(Color(0.06, 0.08, 0.14, 0.85))
+
+	for count: int in [12, 16, 24]:
+		var directions: Array[Vector2] = []
+		for i in range(count):
+			directions.append(Vector2.from_angle(TAU * float(i) / float(count)))
+		_ring_directions[count] = directions
 
 	_quad_shadow_mesh = QuadMesh.new()
 	_quad_shadow_mesh.size = Vector2(2.1, 1.75)
@@ -170,6 +249,16 @@ func _init_shared_resources() -> void:
 	_frenzy_overlay_mat = _make_overlay_mat(Color(1.0, 0.16, 0.32, 0.36), false, 0.30)
 	_dead_overlay_mat = _make_overlay_mat(Color(0.12, 0.14, 0.22, 0.65), true, 0.0)
 	_boss_p2_overlay_mat = _make_overlay_mat(Color(1.0, 0.25, 0.12, 0.24), false, 0.22)
+
+
+func _make_hp_material(color: Color) -> StandardMaterial3D:
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = color
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	if color.a < 1.0:
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	return mat
 
 
 func _make_overlay_mat(col: Color, unshaded: bool = false, glow_energy: float = 0.0) -> StandardMaterial3D:
@@ -269,21 +358,21 @@ func _setup_camera() -> void:
 func _setup_dynamic_meshes() -> void:
 	_zones_im = ImmediateMesh.new()
 	_zones_mesh_inst = MeshInstance3D.new()
+	_zones_mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_zones_mesh_inst.mesh = _zones_im
 	_zones_mesh_inst.material_override = _unshaded_alpha_mat
 	add_child(_zones_mesh_inst)
 
 	_fx_im = ImmediateMesh.new()
 	_fx_mesh_inst = MeshInstance3D.new()
+	_fx_mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_fx_mesh_inst.mesh = _fx_im
 	_fx_mesh_inst.material_override = _unshaded_alpha_mat
 	add_child(_fx_mesh_inst)
 
-	var ret_mesh := TorusMesh.new()
-	ret_mesh.inner_radius = 0.48
-	ret_mesh.outer_radius = 0.68
 	_aim_reticle = MeshInstance3D.new()
-	_aim_reticle.mesh = ret_mesh
+	_aim_reticle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_aim_reticle.mesh = _make_torus(0.48, 0.68, 24)
 	var ret_mat := StandardMaterial3D.new()
 	ret_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	ret_mat.albedo_color = Color(0.23, 0.94, 1.0, 0.88)
@@ -295,6 +384,7 @@ func _setup_dynamic_meshes() -> void:
 	var arr_mesh := PrismMesh.new()
 	arr_mesh.size = Vector3(0.60, 0.70, 0.08)
 	_aim_arrow = MeshInstance3D.new()
+	_aim_arrow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_aim_arrow.mesh = arr_mesh
 	var arr_mat := StandardMaterial3D.new()
 	arr_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -302,6 +392,7 @@ func _setup_dynamic_meshes() -> void:
 	arr_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_aim_arrow.material_override = arr_mat
 	var keyline := MeshInstance3D.new()
+	keyline.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	keyline.mesh = arr_mesh
 	keyline.scale = Vector3(1.43, 1.43, 0.65)
 	keyline.position.z = 0.03
@@ -332,6 +423,11 @@ func screen_to_ground(screen_pos: Vector2) -> Vector2:
 
 func rebuild_arena(world: SimWorld) -> void:
 	clear_dynamic_entities()
+	get_viewport().disable_3d = false
+	_ground_planes.clear()
+	_ambient_lamps.clear()
+	_north_gate_state = -1.0
+	_east_gate_state = -1.0
 	for child in _arena_root.get_children():
 		_arena_root.remove_child(child)
 		child.queue_free()
@@ -342,24 +438,28 @@ func rebuild_arena(world: SimWorld) -> void:
 	_apply_arena_lighting(Color(mdef["bg_color"]))
 	_ground_shader_mat = ShaderMaterial.new()
 	_ground_shader_mat.shader = ARENA_GROUND
-	_ground_shader_mat.set_shader_parameter("map_style", _arena_style)
-	_ground_shader_mat.set_shader_parameter("map_tier", world.map_tier)
-	_ground_shader_mat.set_shader_parameter("paper", Color(PAPER_COLOURS[_arena_style]))
-	_ground_shader_mat.set_shader_parameter("ribbon", Color(TRIM_COLOURS[_arena_style]))
-	_ground_shader_mat.set_shader_parameter("icing", Color(ICING_COLOURS[_arena_style]))
+	_ground_lite_mat = ShaderMaterial.new()
+	_ground_lite_mat.shader = FLAT_GROUND
 	var tile_prefix: String = "harbor" if _arena_style == 0 else ("market" if _arena_style == 1 else "lab")
-	_ground_shader_mat.set_shader_parameter("tile_main", _get_tex("res://assets/sprites/maps/tile_%s_main.png" % tile_prefix))
-	_ground_shader_mat.set_shader_parameter("tile_north", _get_tex("res://assets/sprites/maps/tile_%s_north.png" % tile_prefix))
-	_ground_shader_mat.set_shader_parameter("tile_east", _get_tex("res://assets/sprites/maps/tile_%s_east.png" % tile_prefix))
+	for material: ShaderMaterial in [_ground_shader_mat, _ground_lite_mat]:
+		material.set_shader_parameter("map_style", _arena_style)
+		material.set_shader_parameter("map_tier", world.map_tier)
+		material.set_shader_parameter("paper", Color(PAPER_COLOURS[_arena_style]))
+		material.set_shader_parameter("ribbon", Color(TRIM_COLOURS[_arena_style]))
+		material.set_shader_parameter("icing", Color(ICING_COLOURS[_arena_style]))
+		for sector: String in ["main", "north", "east"]:
+			material.set_shader_parameter("tile_" + sector,
+				_get_tex("res://assets/sprites/maps/tile_%s_%s.png" % [tile_prefix, sector]))
 
 	var floor_root := Node3D.new()
 	floor_root.name = "ArenaGround"
 	_arena_root.add_child(floor_root)
-	_add_arena_plane(floor_root, Vector3.ZERO, Vector2(92, 92), _ground_shader_mat)
+	var floor_material: ShaderMaterial = _ground_lite_mat if _visual_quality == 0 else _ground_shader_mat
+	_ground_planes.append(_add_arena_plane(floor_root, Vector3.ZERO, Vector2(92, 92), floor_material))
 	if world.map_tier >= 2:
-		_add_arena_plane(floor_root, Vector3(0, 0, -62), Vector2(92, 32), _ground_shader_mat)
+		_ground_planes.append(_add_arena_plane(floor_root, Vector3(0, 0, -62), Vector2(92, 32), floor_material))
 	if world.map_tier == 3:
-		_add_arena_plane(floor_root, Vector3(62, 0, 0), Vector2(32, 92), _ground_shader_mat)
+		_ground_planes.append(_add_arena_plane(floor_root, Vector3(62, 0, 0), Vector2(32, 92), floor_material))
 
 	_gate_visuals.clear()
 	_sightlines.clear()
@@ -371,6 +471,11 @@ func rebuild_arena(world: SimWorld) -> void:
 
 
 func clear_dynamic_entities() -> void:
+	get_viewport().disable_3d = true
+	_aim_reticle.hide()
+	_aim_arrow.hide()
+	_view_bounds = Rect2()
+	_zones_dirty = true
 	_trim_tutorial_callouts(0)
 	for pid in _player_hp_bars.keys():
 		_remove_player_hp_bar(str(pid))
@@ -398,7 +503,7 @@ func clear_dynamic_entities() -> void:
 
 	for fl in _floating_labels:
 		if is_instance_valid(fl["label"]):
-			(fl["label"] as Control).queue_free()
+			_release_floating_label(fl["label"])
 	_floating_labels.clear()
 
 
@@ -409,6 +514,7 @@ func _ally_alpha_mul(owner_id: String, local_player_id: String) -> float:
 
 
 func ingest_fx_events(events: Array[Dictionary], on_banner: Callable, on_sfx: Callable) -> void:
+	_zones_dirty = _zones_dirty or not events.is_empty()
 	for ev in events:
 		var etype: String = str(ev["type"])
 		match etype:
@@ -446,16 +552,20 @@ func sync_from_world(world: SimWorld, local_player_id: String, dt: float, render
 	var local_p: Dictionary = world.get_player(local_player_id)
 	var cam_target: Vector2 = _compute_interpolated_player_xz(local_p, tick_changed, alpha)
 	_update_camera(world, local_p, dt, cam_target)
+	_update_view_bounds()
 	_update_sightlines(cam_target)
 	_sync_players(world, local_player_id, dt, tick_changed, alpha)
 	_sync_summons(world)
-	_sync_sector_visuals(world)
+	if tick_changed or _zones_dirty:
+		_sync_sector_visuals(world)
 	_sync_crates(world, dt)
 	_sync_feathers(world)
 	_sync_enemies(world, dt, tick_changed, alpha)
 	_sync_projectiles(world, local_player_id, dt, tick_changed, alpha)
 	_sync_pickups(world)
-	_draw_ground_zones(world, local_player_id)
+	if tick_changed or _zones_dirty:
+		_draw_ground_zones(world, local_player_id)
+		_zones_dirty = false
 	_update_aim_gizmos(local_p, cam_target)
 	_draw_transient_fx(world, local_player_id, dt)
 	_update_floating_labels(dt)
@@ -786,6 +896,7 @@ func _create_player_visual(p: Dictionary) -> Dictionary:
 	sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
 	sprite.shaded = false
 	sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
+	sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	sprite.pixel_size = world_h / float(maxi(16, tex.get_height())) if tex != null else 0.028
 	var foot_anchor: float = _get_mob_foot_anchor(tex)
 	var base_y: float = world_h * foot_anchor + 0.04
@@ -963,11 +1074,19 @@ func _sync_enemies(world: SimWorld, _dt: float, tick_changed: bool = true, alpha
 	for e in world.enemies:
 		var eid: int = int(e["id"])
 		active[eid] = true
+		var curr_xz := Vector2(float(e["x"]), float(e["z"]))
+		if _visual_quality < 2 and not _visible_world_xz(curr_xz):
+			if _enemy_nodes.has(eid):
+				var cached: Dictionary = _enemy_nodes[eid]
+				(cached["root"] as Node3D).hide()
+				cached.erase("curr_xz")
+			continue
 		if not _enemy_nodes.has(eid):
 			_enemy_nodes[eid] = _create_enemy_visual(e)
 
 		var vis: Dictionary = _enemy_nodes[eid]
 		var root: Node3D = vis["root"]
+		root.show()
 		var sprite: Sprite3D = vis["sprite"]
 		var pillar_node: Node3D = vis["pillar_node"]
 		var shadow: MeshInstance3D = vis["shadow"]
@@ -978,7 +1097,6 @@ func _sync_enemies(world: SimWorld, _dt: float, tick_changed: bool = true, alpha
 		var phase: float = float(e["anim_seed"])
 
 		var ey: float = float(e.get("y", 0.0))
-		var curr_xz := Vector2(float(e["x"]), float(e["z"]))
 		if not vis.has("curr_xz"):
 			vis["prev_xz"] = curr_xz
 			vis["curr_xz"] = curr_xz
@@ -988,8 +1106,10 @@ func _sync_enemies(world: SimWorld, _dt: float, tick_changed: bool = true, alpha
 			vis["curr_xz"] = curr_xz
 		var interp_xz: Vector2 = (vis["prev_xz"] as Vector2).lerp(vis["curr_xz"] as Vector2, alpha)
 		root.position = Vector3(interp_xz.x, 0.0, interp_xz.y)
-		var sh_s: float = maxf(0.4, 1.0 - ey * 0.15) * float(e["radius"]) * 1.08
-		shadow.scale = Vector3(sh_s, 1.0, sh_s * 0.88)
+		shadow.visible = _visual_quality > 0 or bool(e["is_elite"])
+		if shadow.visible:
+			var sh_s: float = maxf(0.4, 1.0 - ey * 0.15) * float(e["radius"]) * 1.08
+			shadow.scale = Vector3(sh_s, 1.0, sh_s * 0.88)
 
 		if pillar_node != null:
 			pillar_node.rotation.y = world.elapsed_time * 1.4 + phase
@@ -1093,6 +1213,7 @@ func _create_enemy_visual(e: Dictionary) -> Dictionary:
 		sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
 		sprite.shaded = false
 		sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
+		sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		sprite.pixel_size = h_est / float(maxi(16, tex.get_height())) if tex != null else 0.025
 		base_y = h_est * _get_mob_foot_anchor(tex) + 0.03
 		sprite.position = Vector3(0.0, base_y, 0.0)
@@ -1106,32 +1227,18 @@ func _create_enemy_visual(e: Dictionary) -> Dictionary:
 		ring_m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(elite_ring)
 
-	var bar_w: float = 2.4 if is_elite else 1.2
-	var bar_h: float = 0.20 if is_elite else 0.12
-
-	var bg_quad := QuadMesh.new()
-	bg_quad.size = Vector2(bar_w + 0.08, bar_h + 0.05)
 	var hp_bg := MeshInstance3D.new()
-	hp_bg.mesh = bg_quad
+	hp_bg.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	hp_bg.mesh = _elite_hp_back_mesh if is_elite else _small_hp_back_mesh
 	hp_bg.position = Vector3(0.0, h_est + 0.42, 0.0)
-	var bg_mat := StandardMaterial3D.new()
-	bg_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	bg_mat.albedo_color = Color(0.06, 0.08, 0.14, 0.85)
-	bg_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	bg_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
-	hp_bg.material_override = bg_mat
+	hp_bg.material_override = _hp_back_mat
 	root.add_child(hp_bg)
 
-	var fill_quad := QuadMesh.new()
-	fill_quad.size = Vector2(bar_w, bar_h)
 	var hp_fill := MeshInstance3D.new()
-	hp_fill.mesh = fill_quad
+	hp_fill.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	hp_fill.mesh = _elite_hp_mesh if is_elite else _small_hp_mesh
 	hp_fill.position = Vector3(0.0, h_est + 0.43, 0.02)
-	var fill_mat := StandardMaterial3D.new()
-	fill_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	fill_mat.albedo_color = Color("#ffbe0b") if is_elite else Color("#ff3b6b")
-	fill_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
-	hp_fill.material_override = fill_mat
+	hp_fill.material_override = _elite_hp_mat if is_elite else _small_hp_mat
 	root.add_child(hp_fill)
 
 	return {
@@ -1144,7 +1251,7 @@ func _create_enemy_visual(e: Dictionary) -> Dictionary:
 		"shadow": shadow,
 		"hp_bg": hp_bg,
 		"hp_fill": hp_fill,
-		"half_bar": bar_w * 0.5,
+		"half_bar": 1.2 if is_elite else 0.6,
 		"base_h": h_est,
 		"base_y": base_y,
 	}
@@ -1155,10 +1262,17 @@ func _sync_projectiles(world: SimWorld, local_player_id: String, dt: float, tick
 	for proj in world.projectiles:
 		var pid: int = int(proj["id"])
 		active[pid] = true
+		var curr_v := Vector3(float(proj["x"]), float(proj["y"]), float(proj["z"]))
+		if _visual_quality < 2 and not _visible_world_xz(Vector2(curr_v.x, curr_v.z), 5.0):
+			if _proj_nodes.has(pid):
+				(_proj_nodes[pid] as Node3D).hide()
+				_proj_pos_interp.erase(pid)
+				_proj_trails.erase(pid)
+			continue
 		if not _proj_nodes.has(pid):
 			_proj_nodes[pid] = _create_proj_node(proj, local_player_id)
 		var node: Node3D = _proj_nodes[pid]
-		var curr_v := Vector3(float(proj["x"]), float(proj["y"]), float(proj["z"]))
+		node.show()
 		if not _proj_pos_interp.has(pid):
 			_proj_pos_interp[pid] = {"prev": curr_v, "curr": curr_v}
 		elif tick_changed:
@@ -1180,7 +1294,8 @@ func _sync_projectiles(world: SimWorld, local_player_id: String, dt: float, tick
 		var owner_id: String = str(proj.get("owner_id", ""))
 		if owner_id != "enemy" or style == "boss_sword":
 			var p_lv: int = int(proj.get("level", 6 if bool(proj.get("evolved", false)) else 1))
-			var max_pts: int = clampi(2 + p_lv, 3, 8)
+			var point_cap: int = 4 if _visual_quality == 0 else (6 if _visual_quality == 1 else 8)
+			var max_pts: int = clampi(2 + p_lv, 3, point_cap)
 			if not _proj_trails.has(pid):
 				var init_pts: Array[Vector3] = []
 				init_pts.append(pos_v)
@@ -1195,10 +1310,10 @@ func _sync_projectiles(world: SimWorld, local_player_id: String, dt: float, tick
 			else:
 				var tr_d: Dictionary = _proj_trails[pid]
 				var pts: Array[Vector3] = tr_d["pts"]
-				if pts.is_empty() or pts[0].distance_to(pos_v) >= 0.18:
+				if pts.is_empty() or pts[0].distance_squared_to(pos_v) >= 0.0324:
 					pts.push_front(pos_v)
-					while pts.size() > max_pts:
-						pts.pop_back()
+				while pts.size() > max_pts:
+					pts.pop_back()
 
 	for pid in _proj_nodes.keys():
 		if not active.has(pid):
@@ -1233,11 +1348,10 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			evo_mat.albedo_color = Color(1.0, 0.90, 0.45, 0.86 * a_mul)
 			evo_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		for tier in range(rings):
-			var tr := TorusMesh.new()
 			var tr_r: float = r * (0.42 + float(tier) * 0.28) * (0.90 + float(lv) * 0.04)
-			tr.inner_radius = tr_r * 0.72
-			tr.outer_radius = tr_r
+			var tr := _make_torus(tr_r * 0.72, tr_r)
 			var mi := MeshInstance3D.new()
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			mi.mesh = tr
 			mi.position = Vector3(0.0, float(tier) * 0.62 - 0.3, 0.0)
 			mi.rotation.z = 0.16 * (1.0 if tier % 2 == 0 else -1.0)
@@ -1245,6 +1359,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			grp.add_child(mi)
 		if lv >= 5:
 			var core := MeshInstance3D.new()
+			core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			core.mesh = _cyl_mesh
 			core.scale = Vector3(r * 0.28, float(rings) * 0.45, r * 0.28)
 			core.position = Vector3(0.0, float(rings) * 0.24, 0.0)
@@ -1266,6 +1381,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		w_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		for seg in [-1, 0, 1]:
 			var bm := MeshInstance3D.new()
+			bm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			bm.mesh = _prism_mesh
 			bm.scale = Vector3(0.7, 0.22, r * 1.15)
 			bm.position = Vector3(-absf(float(seg)) * 0.45, 0.0, float(seg) * r * 0.55)
@@ -1278,6 +1394,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 	if style == "train_car":
 		var grp := Node3D.new()
 		var body := MeshInstance3D.new()
+		body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		body.mesh = _box_mesh
 		var body_w: float = r * (2.15 if lv == 6 else 1.8)
 		var body_l: float = 7.2 if lv == 6 else 6.4
@@ -1292,6 +1409,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		grp.add_child(body)
 		if lv >= 3:
 			var roof := MeshInstance3D.new()
+			roof.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			roof.mesh = _box_mesh
 			roof.scale = Vector3(body_l * 0.78, 0.38, body_w * 0.72)
 			roof.position = Vector3(-0.2, 1.24, 0.0)
@@ -1304,6 +1422,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			grp.add_child(roof)
 
 			var beam := MeshInstance3D.new()
+			beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			beam.mesh = _box_mesh
 			beam.scale = Vector3(4.2, 0.18, body_w * 0.92)
 			beam.position = Vector3(body_l * 0.5 + 2.0, -0.35, 0.0)
@@ -1315,6 +1434,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			grp.add_child(beam)
 		if lv == 6:
 			var trim := MeshInstance3D.new()
+			trim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			trim.mesh = _box_mesh
 			trim.scale = Vector3(body_l * 1.02, 0.34, body_w * 1.06)
 			trim.position = Vector3(0.0, 0.0, 0.0)
@@ -1338,6 +1458,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			b_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		for k in range(2):
 			var wing := MeshInstance3D.new()
+			wing.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			wing.mesh = _prism_mesh
 			wing.scale = Vector3(1.55, 0.12, 0.42) * lv_sc
 			wing.rotation.y = float(k) * PI * 0.5
@@ -1345,6 +1466,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			grp.add_child(wing)
 		if lv >= 3:
 			var core := MeshInstance3D.new()
+			core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			core.mesh = _sphere_mesh
 			core.scale = Vector3(0.32, 0.16, 0.32) * lv_sc
 			var cmat := StandardMaterial3D.new()
@@ -1354,10 +1476,9 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 			core.material_override = cmat
 			grp.add_child(core)
 		if lv >= 5:
-			var halo_mesh := TorusMesh.new()
-			halo_mesh.inner_radius = 0.46 * lv_sc
-			halo_mesh.outer_radius = 0.62 * lv_sc
+			var halo_mesh := _make_torus(0.46 * lv_sc, 0.62 * lv_sc)
 			var halo := MeshInstance3D.new()
+			halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			halo.mesh = halo_mesh
 			var hmat := StandardMaterial3D.new()
 			hmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -1369,6 +1490,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		return grp
 
 	var inst := MeshInstance3D.new()
+	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mat := StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.albedo_color = Color(col.r, col.g, col.b, col.a * a_mul)
@@ -1402,10 +1524,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		inst.scale = base_scale
 	elif style == "boomerang":
 		is_upgradable_player_proj = true
-		var torus := TorusMesh.new()
-		torus.inner_radius = r * 0.45 * lv_sc
-		torus.outer_radius = r * lv_sc
-		inst.mesh = torus
+		inst.mesh = _make_torus(r * 0.45 * lv_sc, r * lv_sc)
 		base_scale = Vector3.ONE
 		inst.scale = base_scale
 	elif style == "phantom_slash":
@@ -1449,6 +1568,7 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		root.add_child(inst)
 
 		var core := MeshInstance3D.new()
+		core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		core.mesh = inst.mesh
 		core.scale = base_scale * 0.55
 		core.rotation = inst.rotation
@@ -1460,11 +1580,10 @@ func _create_proj_node(proj: Dictionary, local_player_id: String) -> Node3D:
 		root.add_child(core)
 
 		if lv >= 5:
-			var ring_m := TorusMesh.new()
 			var ring_rad: float = maxf(0.32, r * 0.72) * lv_sc
-			ring_m.inner_radius = ring_rad * 0.70
-			ring_m.outer_radius = ring_rad
+			var ring_m := _make_torus(ring_rad * 0.70, ring_rad)
 			var ring_inst := MeshInstance3D.new()
+			ring_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			ring_inst.mesh = ring_m
 			if style != "boomerang":
 				ring_inst.rotation.z = PI * 0.5
@@ -1487,21 +1606,28 @@ func _sync_pickups(world: SimWorld) -> void:
 	for pk in world.pickups:
 		var id: int = int(pk["id"])
 		var kind: String = str(pk["kind"])
-		var height: float = float(PICKUP_HEIGHTS.get(kind, 0.4))
 		active[id] = true
+		var xz := Vector2(float(pk["x"]), float(pk["z"]))
+		if _visual_quality < 2 and not _visible_world_xz(xz):
+			if _pickup_nodes.has(id):
+				(_pickup_nodes[id] as Sprite3D).hide()
+			continue
+		var height: float = float(PICKUP_HEIGHTS.get(kind, 0.4))
 		if not _pickup_nodes.has(id):
 			_pickup_nodes[id] = _sticker(self, kind, Vector3.ZERO, height)
 		var icon: Sprite3D = _pickup_nodes[id]
+		icon.show()
 		# Stacked experience can be promoted in place while keeping its original ID.
-		if icon.texture != _sticker_texture(kind):
-			icon.texture = _sticker_texture(kind)
+		var texture: Texture2D = _sticker_texture(kind)
+		if icon.texture != texture:
+			icon.texture = texture
 			icon.pixel_size = height / float(icon.texture.get_height())
 		var age: float = float(pk["age"])
 		var bob: float = sin(age * 4.1 + float(id)) * minf(height * 0.13, 0.105)
 		var pop: float = maxf(0.0, 1.0 - age * 3.2)
-		var bounce: float = sin(PI * pop)
+		var bounce: float = sin(PI * pop) if pop > 0.0 else 0.0
 		var base_y: float = 0.92 if kind == "access_card" else height * 0.56 + 0.08
-		icon.position = Vector3(float(pk["x"]), base_y + bob + bounce * 0.50, float(pk["z"]))
+		icon.position = Vector3(xz.x, base_y + bob + bounce * 0.50, xz.y)
 		icon.scale = Vector3.ONE * (1.0 + 0.26 * bounce)
 
 	for id in _pickup_nodes.keys():
@@ -1537,6 +1663,8 @@ func _append_paper_flurry(tris: Array, elapsed: float) -> void:
 	var tint := Color(ICING_COLOURS[_arena_style])
 	for x in range(origin.x - 4, origin.x + 5):
 		for z in range(origin.y - 3, origin.y + 3):
+			if _visual_quality == 1 and (x + z) % 2 != 0:
+				continue
 			var phase: float = float(x * 143 + z * 237) * 0.719
 			var t: float = fposmod(elapsed * 0.21 + phase, 1.0)
 			var px: float = float(x) * 7.0 + sin(phase * 0.71) * 2.5 + t * 1.7
@@ -1562,7 +1690,7 @@ func _draw_ground_zones(world: SimWorld, local_player_id: String = "p1") -> void
 	_zones_im.clear_surfaces()
 	var tris: Array = []
 	var lines: Array = []
-	if not world.boss_arena_active:
+	if _visual_quality > 0 and not world.boss_arena_active:
 		_append_paper_flurry(tris, world.elapsed_time)
 	if world.tutorial_director != null:
 		_draw_tutorial_guide(tris, world.get_active_objective(), world.get_player(local_player_id), world.elapsed_time)
@@ -1574,8 +1702,10 @@ func _draw_ground_zones(world: SimWorld, local_player_id: String = "p1") -> void
 		var bar: float = world.boss_arena_radius
 		_append_ring(tris, bax, baz, bar - 0.35, bar + 0.35, 0.06, Color(1.0, 0.12, 0.28, 0.88))
 		_append_ring(tris, bax, baz, bar + 0.35, bar + 2.5, 0.03, Color(0.85, 0.05, 0.18, 0.32))
-		for seg_k in range(16):
-			var sa_w: float = (float(seg_k) / 16.0) * TAU + world.elapsed_time * 0.35
+		# The solid danger ring remains full-size; only the flame wall detail varies.
+		var flame_count: int = 8 if _visual_quality == 0 else 16
+		for seg_k in range(flame_count):
+			var sa_w: float = (float(seg_k) / float(flame_count)) * TAU + world.elapsed_time * 0.35
 			_append_vertical_wall(tris, bax + cos(sa_w) * bar, baz + sin(sa_w) * bar, 4.2, 2.2, sa_w + PI * 0.5, Color(1.0, 0.16, 0.32, 0.42))
 
 	if not world.active_yuumi_quest.is_empty() and str(world.active_yuumi_quest["kind"]) == "yarn_ball":
@@ -1904,7 +2034,7 @@ func _draw_transient_fx(world: SimWorld, local_player_id: String, dt: float) -> 
 			var mid_z: float = (pa.z + pb.z) * 0.5
 			var mid_y: float = (pa.y + pb.y) * 0.5
 			_append_oriented_rect(tris, mid_x, mid_z, seg_len * 1.08, seg_w, seg_ang, mid_y, Color(tr_col.r, tr_col.g, tr_col.b, seg_a))
-			if tr_lv >= 3:
+			if tr_lv >= (5 if _visual_quality == 0 else 3):
 				_append_oriented_rect(tris, mid_x, mid_z, seg_len * 1.05, seg_w * 0.36, seg_ang, mid_y + 0.02, Color(1.0, 1.0, 1.0, minf(0.95, seg_a * 1.18)))
 
 	for i in range(_transient_fx.size() - 1, -1, -1):
@@ -2297,7 +2427,8 @@ func _draw_transient_fx(world: SimWorld, local_player_id: String, dt: float) -> 
 					var dir := Vector2.from_angle(PI * 0.25 + float(k) * PI * 0.5)
 					var q := Vector2(origin.x, origin.z) + dir * reach
 					_append_oriented_rect(tris, q.x, q.y, 0.87 * (1.0 - t), 0.16, dir.angle(), origin.y, Color(1.0, 0.83, 0.31, alpha))
-					_append_oriented_rect(tris, q.x, q.y, 0.64 * (1.0 - t), 0.08, dir.angle(), origin.y + 0.01, Color(1, 1, 1, alpha))
+					if _visual_quality > 0:
+						_append_oriented_rect(tris, q.x, q.y, 0.64 * (1.0 - t), 0.08, dir.angle(), origin.y + 0.01, Color(1, 1, 1, alpha))
 
 			"particle":
 				var col: Color = fx["color"]
@@ -2310,7 +2441,7 @@ func _draw_transient_fx(world: SimWorld, local_player_id: String, dt: float) -> 
 				var size: float = (1.0 - t * t) * 0.36
 				var spin: float = float(fx["spin"]) + t * 3.8
 				_append_oriented_rect(tris, pos.x, pos.z, size, size * 0.50, spin, maxf(0.05, pos.y), Color(col, alpha))
-				if bool(fx["glint"]):
+				if bool(fx["glint"]) and _visual_quality > 0:
 					var cream := Color(1, 0.96, 0.77, alpha)
 					_append_oriented_rect(tris, pos.x, pos.z, size * 1.70, size * 0.28, spin, maxf(0.06, pos.y + 0.01), cream)
 					_append_oriented_rect(tris, pos.x, pos.z, size * 1.60, size * 0.28, spin + PI * 0.5, maxf(0.06, pos.y + 0.01), cream)
@@ -2339,11 +2470,15 @@ func _draw_transient_fx(world: SimWorld, local_player_id: String, dt: float) -> 
 
 func _spawn_particle_burst(ev: Dictionary) -> void:
 	# Bound decorative debris only. Never discard a gameplay telegraph on a busy frame.
-	var count: int = mini(16, mini(int(ev["count"]), 175 - _transient_fx.size()))
+	var origin := Vector3(float(ev["x"]), float(ev["y"]), float(ev["z"]))
+	if not _visible_world_xz(Vector2(origin.x, origin.z), 5.0):
+		return
+	var burst_max: int = 7 if _visual_quality == 0 else (11 if _visual_quality == 1 else 16)
+	var total_max: int = 68 if _visual_quality == 0 else (112 if _visual_quality == 1 else 175)
+	var count: int = mini(burst_max, mini(int(ev["count"]), total_max - _transient_fx.size()))
 	if count <= 0:
 		return
 	var spd: float = float(ev["speed"])
-	var origin := Vector3(float(ev["x"]), float(ev["y"]), float(ev["z"]))
 	var offset: float = _stage_rng.randf() * TAU
 	for i in range(count):
 		var a: float = offset + TAU * float(i) / float(count) + _stage_rng.randf_range(-0.16, 0.16)
@@ -2383,37 +2518,46 @@ func _append_star8(out: Array, cx: float, cz: float, r: float, y: float, col: Co
 func _append_sector(out: Array, cx: float, cz: float, r: float, angle: float, arc: float, y: float, col: Color) -> void:
 	var segs: int = maxi(8, int(ceil(22.0 * (arc / TAU))))
 	var start_a: float = angle - arc * 0.5
+	var step_a: float = arc / float(segs)
 	var center := Vector3(cx, y, cz)
-	for i in range(segs):
-		var a0: float = start_a + (float(i) / float(segs)) * arc
-		var a1: float = start_a + (float(i + 1) / float(segs)) * arc
+	var prev := Vector3(cx + cos(start_a) * r, y, cz + sin(start_a) * r)
+	for i in range(1, segs + 1):
+		var a: float = start_a + float(i) * step_a
+		var next := Vector3(cx + cos(a) * r, y, cz + sin(a) * r)
 		out.append(center); out.append(col)
-		out.append(Vector3(cx + cos(a0) * r, y, cz + sin(a0) * r)); out.append(col)
-		out.append(Vector3(cx + cos(a1) * r, y, cz + sin(a1) * r)); out.append(col)
+		out.append(prev); out.append(col)
+		out.append(next); out.append(col)
+		prev = next
 
 
 func _append_ring(out: Array, cx: float, cz: float, r_in: float, r_out: float, y: float, col: Color) -> void:
 	var segs: int = 24
-	for i in range(segs):
-		var a0: float = (float(i) / float(segs)) * TAU
-		var a1: float = (float(i + 1) / float(segs)) * TAU
-		var i0 := Vector3(cx + cos(a0) * r_in, y, cz + sin(a0) * r_in)
-		var o0 := Vector3(cx + cos(a0) * r_out, y, cz + sin(a0) * r_out)
-		var i1 := Vector3(cx + cos(a1) * r_in, y, cz + sin(a1) * r_in)
-		var o1 := Vector3(cx + cos(a1) * r_out, y, cz + sin(a1) * r_out)
+	if _visual_quality < 2 and r_out <= 4.0:
+		segs = 12 if _visual_quality == 0 and r_out <= 2.0 else 16
+	var dirs: Array[Vector2] = _ring_directions[segs]
+	var center := Vector3(cx, y, cz)
+	var i0 := center + Vector3(r_in, 0.0, 0.0)
+	var o0 := center + Vector3(r_out, 0.0, 0.0)
+	for i in range(1, segs + 1):
+		var d: Vector2 = dirs[i % segs]
+		var i1 := center + Vector3(d.x * r_in, 0.0, d.y * r_in)
+		var o1 := center + Vector3(d.x * r_out, 0.0, d.y * r_out)
 		out.append(i0); out.append(col)
 		out.append(o0); out.append(col)
 		out.append(o1); out.append(col)
 		out.append(i0); out.append(col)
 		out.append(o1); out.append(col)
 		out.append(i1); out.append(col)
-
+		i0 = i1
+		o0 = o1
 
 func _append_oriented_rect(out: Array, cx: float, cz: float, length: float, width: float, angle: float, y: float, col: Color) -> void:
-	var fx := cos(angle) * length * 0.5
-	var fz := sin(angle) * length * 0.5
-	var rx := -sin(angle) * width * 0.5
-	var rz := cos(angle) * width * 0.5
+	var c := cos(angle)
+	var s := sin(angle)
+	var fx := c * length * 0.5
+	var fz := s * length * 0.5
+	var rx := -s * width * 0.5
+	var rz := c * width * 0.5
 	var p0 := Vector3(cx - fx - rx, y, cz - fz - rz)
 	var p1 := Vector3(cx + fx - rx, y, cz + fz - rz)
 	var p2 := Vector3(cx + fx + rx, y, cz + fz + rz)
@@ -2432,18 +2576,30 @@ func _spawn_floating_label(ev: Dictionary) -> void:
 	var is_crit: bool = bool(ev["is_crit"])
 	var is_hurt: bool = bool(ev["is_hurt"])
 	var is_heal: bool = bool(ev["is_heal"])
-	var label_txt: String = str(ev["label"])
+	var label_txt: String = str(ev.get("label", ""))
 
 	var emphasis: bool = is_crit or is_hurt or is_heal or label_txt != ""
 	var cap: int = 60 if is_hurt or is_heal or label_txt != "" else (46 if is_crit else 32)
+	if _visual_quality == 0:
+		cap = 38 if is_hurt or is_heal or label_txt != "" else (24 if is_crit else 16)
 	if _floating_labels.size() >= cap:
 		return
 	var origin := Vector3(float(ev["x"]), float(ev["y"]), float(ev["z"]))
-	if is_crit and _transient_fx.size() < 145:
+	if not _visible_world_xz(Vector2(origin.x, origin.z)):
+		return
+	if is_crit and _transient_fx.size() < (52 if _visual_quality == 0 else 145):
 		_transient_fx.append({"type": "crit_glint", "pos": origin - Vector3.UP * 0.32, "duration": 0.20, "age": 0.0})
 
-	var lbl := Label.new()
-	lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var lbl: Label
+	if _label_pool.is_empty():
+		lbl = Label.new()
+		lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		lbl.add_theme_color_override("font_outline_color", Color("#342140"))
+		floating_layer.add_child(lbl)
+	else:
+		lbl = _label_pool.pop_back()
+	lbl.modulate = Color.WHITE
+	lbl.show()
 	if label_txt != "":
 		lbl.text = label_txt
 		lbl.add_theme_color_override("font_color", Color("#ff4d6d") if is_hurt else Color("#72efdd"))
@@ -2465,13 +2621,12 @@ func _spawn_floating_label(ev: Dictionary) -> void:
 		lbl.add_theme_color_override("font_color", Color("#f8fafc"))
 		lbl.add_theme_font_size_override("font_size", 17)
 
-	lbl.add_theme_color_override("font_outline_color", Color("#342140"))
 	lbl.add_theme_constant_override("outline_size", 6 if emphasis else 5)
-	floating_layer.add_child(lbl)
 
 	# Stagger the path of simultaneous hits, independent of frame rate.
 	_hit_lane = (_hit_lane + 1) % 5
 	var lane: float = [0.0, 1.0, -1.0, 0.5, -0.5][_hit_lane]
+	lbl.reset_size()
 	lbl.pivot_offset = lbl.get_combined_minimum_size() * 0.5
 	_floating_labels.append({
 		"label": lbl,
@@ -2481,6 +2636,14 @@ func _spawn_floating_label(ev: Dictionary) -> void:
 		"age": 0.0,
 		"dur": 0.69 if emphasis else 0.51,
 	})
+
+
+func _release_floating_label(label: Label) -> void:
+	label.hide()
+	if _label_pool.size() < 60:
+		_label_pool.append(label)
+	else:
+		label.queue_free()
 
 
 func _update_floating_labels(dt: float) -> void:
@@ -2496,7 +2659,7 @@ func _update_floating_labels(dt: float) -> void:
 		var age: float = float(item["age"]) + dt
 		var dur: float = float(item["dur"])
 		if age >= dur:
-			lbl.queue_free()
+			_release_floating_label(lbl)
 			_floating_labels.remove_at(i)
 			continue
 		item["age"] = age
@@ -2746,9 +2909,16 @@ func _build_pixel_device(parent: Node3D, kind: String, tint: Color) -> void:
 
 func _sync_sector_visuals(world: SimWorld) -> void:
 	if _ground_shader_mat != null:
-		_ground_shader_mat.set_shader_parameter("stage_clock", world.elapsed_time)
-		_ground_shader_mat.set_shader_parameter("north_open", 1.0 if bool(world.unlocked_gates.get("gate_tier2", false)) else 0.0)
-		_ground_shader_mat.set_shader_parameter("east_open", 1.0 if bool(world.unlocked_gates.get("gate_tier3", false)) else 0.0)
+		if _visual_quality > 0:
+			_ground_shader_mat.set_shader_parameter("stage_clock", world.elapsed_time)
+		var north: float = 1.0 if bool(world.unlocked_gates.get("gate_tier2", false)) else 0.0
+		var east: float = 1.0 if bool(world.unlocked_gates.get("gate_tier3", false)) else 0.0
+		if north != _north_gate_state or east != _east_gate_state:
+			for material: ShaderMaterial in [_ground_shader_mat, _ground_lite_mat]:
+				material.set_shader_parameter("north_open", north)
+				material.set_shader_parameter("east_open", east)
+			_north_gate_state = north
+			_east_gate_state = east
 	for obs in world.obstacles:
 		var id: int = int(obs["id"])
 		if not _gate_visuals.has(id):
@@ -2825,7 +2995,7 @@ func _apply_arena_lighting(bg: Color) -> void:
 			env.fog_density = 0.0014
 
 
-func _add_arena_plane(parent: Node3D, pos: Vector3, dimensions: Vector2, material: Material) -> void:
+func _add_arena_plane(parent: Node3D, pos: Vector3, dimensions: Vector2, material: Material) -> MeshInstance3D:
 	var plane := PlaneMesh.new()
 	plane.size = dimensions
 	var inst := MeshInstance3D.new()
@@ -2834,6 +3004,7 @@ func _add_arena_plane(parent: Node3D, pos: Vector3, dimensions: Vector2, materia
 	inst.position = pos
 	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(inst)
+	return inst
 
 
 func _build_map_vista(world: SimWorld) -> void:
@@ -2950,6 +3121,8 @@ func _build_walkway_prop(parent: Node3D, point: Vector2) -> void:
 		lamp.light_energy = 1.55
 		lamp.omni_range = 14.5
 		lamp.shadow_enabled = false
+		lamp.visible = _visual_quality > 0
+		_ambient_lamps.append(lamp)
 		fixture.add_child(lamp)
 	else:
 		_sector_box(fixture, Vector3(arm * 0.41, 3.91, 0), Vector3(1.05, 0.14, 0.15), Color("#5f6877"))
